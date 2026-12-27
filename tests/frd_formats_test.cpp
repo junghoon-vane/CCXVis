@@ -115,6 +115,24 @@ try {
     testBinary(file, 2);
     testBinary(file, 3);
     testAscii(file);
+    {
+        std::ofstream out(file);
+        out << "    1C\n    1C\n    2C\n";
+        for (int i : {1, 2, 3})
+            out << " -1" << std::setw(5) << i << std::setw(12) << i << std::setw(12) << 0 << std::setw(12) << 0 << "\n";
+        out << " -3\n";
+        header(out, "    3C", 1, 0);
+        out << " -1    1   11    0WATER\n -2    1    2\n -1    2   11    0AIR\n -2    2    3\n -3\n";
+        header(out, "  100C", 2, 0);
+        out << " -4  TEST        1    1\n -5  T           1    1\n -1    4           9\n -1    2           8\n -3\n 9999\n";
+    }
+    auto legacy = ccxvis::FrdDocument::open(file);
+    require(legacy.mesh().elements[0].material != legacy.mesh().elements[1].material,
+            "Named fluid materials retain distinct averaging regions");
+    const auto partial = legacy.readField(0);
+    require(legacy.extraElements() && legacy.datasets()[0].offMeshRows == 1 && legacy.mesh().elements.size() == 2 && partial.components[0][1] == 8 &&
+            std::isnan(partial.components[0][0]), "Repeated header, extra elements and off-mesh value");
+
     std::filesystem::remove(file);
 
     const ccxvis::Dataset stress{"STRESS", {"SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"}};
@@ -122,6 +140,26 @@ try {
                                   ccxvis::Derived::Mises);
     require(std::abs(mises[0] - 100) < 1e-10 && std::abs(mises[1] - std::sqrt(3.0)) < 1e-10,
             "von Mises in tension and shear");
+    using K = ccxvis::Derived;
+    ccxvis::FieldValues t{{{0,4,10}, {0,4,0}, {0,4,0}, {3,0,0}, {0,0,0}, {0,0,0}}};
+    auto value = [&](K k, int i = 0){return ccxvis::derive(stress,t,k,20).at(i);};
+    require(value(K::Maximum)==3 && value(K::Minimum)==-3 && value(K::Intermediate)==0 &&
+            value(K::Tresca)==6 && value(K::MaxShear)==3, "Principal stresses under pure shear");
+    require(value(K::Mean,1)==4 && std::isnan(value(K::Triaxiality,1)) &&
+            std::abs(value(K::Triaxiality,2)-1./3)<1e-12 && std::abs(value(K::Safety,2)-2)<1e-12,
+            "Hydrostatic and uniaxial stress ratios");
+    const auto direction = ccxvis::principalDirections(stress,t,0);
+    require(std::abs(direction[0][0]*direction[0][1]-.5)<1e-12 && std::isnan(direction[1][0]),
+            "Principal directions and degenerate axes");
+    require(ccxvis::derive({"MESTRAIN",{"MEZZ","MEYY","MEXX","MEYZ","MEXY","MEXZ"}},t,K::Minimum)[0]==-3,
+            "Principal strain with reordered channels");
+    require(ccxvis::derive({"V3DF",{"V3","V1","V2"}},{{{0},{3},{4}}},K::Magnitude)[0]==5,
+            "Velocity magnitude");
+    const ccxvis::Dataset contact{"CONTACT",{"CSHEAR2","CPRESS","CSHEAR1"}};
+    const ccxvis::FieldValues c{{{4,0},{0,7},{3,0}}};
+    require(ccxvis::derive(contact,c,K::Shear)[0] == 5 &&
+            std::isnan(ccxvis::derive(contact,c,K::Pressure)[0]) &&
+            ccxvis::derive(contact,c,K::Pressure)[1] == 7, "Contact shear and positive pressure mask");
     ccxvis::Element hex{1, 4, {}};
     for (std::size_t i = 0; i < 20; ++i) hex.points.push_back(i);
     const auto ordered = ccxvis::vtkConnectivity(hex);

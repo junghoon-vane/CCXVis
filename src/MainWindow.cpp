@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "MainWindow.h"
+#include "ContourPresentation.h"
 #include "CurvePlot.h"
+#include "DesktopIcons.h"
 #include "Viewport.h"
 
 #include <QAction>
@@ -11,20 +13,28 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMap>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
+#include <QProcess>
+#include <QResizeEvent>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QToolBar>
 #include <QToolButton>
+#include <QVariant>
+#include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -32,8 +42,6 @@
 #include <cmath>
 
 namespace {
-constexpr int magnitude = ccxvis::magnitudeComponent;
-constexpr int mises = ccxvis::misesComponent;
 constexpr int sectionSteps = 1000;
 using SectionAxis = Viewport::SectionAxis;
 constexpr std::array sectionAxes{SectionAxis::X, SectionAxis::Y, SectionAxis::Z};
@@ -43,42 +51,109 @@ double sectionMidpoint(const std::array<double, 2>& bounds)
     return 0.5 * bounds[0] + 0.5 * bounds[1];
 }
 
-QString frameLabel(const ccxvis::Frame& frame, int ordinal)
+using ccxvis::componentName;
+using ccxvis::fieldName;
+
+using ccxvis::desktopIcon;
+using ccxvis::Icon;
+
+class ResultsToolbar : public QToolBar {
+public:
+    explicit ResultsToolbar(QWidget* parent) : QToolBar("Result shortcuts", parent)
+    {
+        setObjectName("resultsToolbar");
+        setMovable(false);
+        setIconSize(QSize(24, 24));
+        setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        // Reserve space for the three selectors before showing button captions.
+        if (toolButtonStyle() == Qt::ToolButtonTextUnderIcon) expandedWidth_ = sizeHint().width();
+        const bool compact = event->size().width() < expandedWidth_;
+        setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextUnderIcon);
+        setIconSize(compact ? QSize(20, 20) : QSize(24, 24));
+        QToolBar::resizeEvent(event);
+    }
+
+private:
+    int expandedWidth_ = 0;
+};
+
+void addToolbarMenu(QToolBar* toolbar, QMenu* menu)
 {
-    QString label;
-    if (frame.mode > 0)
-        label = QString("Mode %1").arg(frame.mode);
-    else if (frame.step > 0 || frame.increment > 0)
-        label = QString("Step %1 · Increment %2").arg(frame.step).arg(frame.increment);
-    else
-        label = QString("Frame %1").arg(ordinal + 1);
-    if (frame.diameter >= 0) label += QString(" · ND %1").arg(frame.diameter);
-    if (frame.subcase) label += QString(" · Subcase %1").arg(frame.subcase);
-    if (frame.mode || frame.analysis == 1 || frame.parameter != 0)
-        label += QString("  (%1)").arg(frame.parameter, 0, 'g', 8);
-    return label;
+    toolbar->addAction(menu->menuAction());
+    auto* button = qobject_cast<QToolButton*>(toolbar->widgetForAction(menu->menuAction()));
+    button->setPopupMode(QToolButton::InstantPopup);
+    button->setMinimumWidth(48);
 }
 
-QString fieldName(const std::string& name)
+QString chooseFrdFile(QWidget* parent)
 {
-    if (name == "DISP") return "Displacement";
-    if (name == "STRESS") return "Stress";
-    if (name == "NDTEMP") return "Temperature";
-    if (name == "TOSTRAIN") return "Total strain";
-    return QString::fromStdString(name);
+    QFileDialog dialog(parent);
+    dialog.setOption(QFileDialog::DontUseNativeDialog);
+    dialog.setStyleSheet("QToolButton { padding: 4px; }");
+    dialog.setWindowTitle("Open CalculiX results");
+    dialog.setFileMode(QFileDialog::ExistingFile);
+    dialog.setNameFilter("FRD results (*.frd *.FRD)");
+
+    // Reuse Qt's navigation buttons and their existing shortcuts and tooltips.
+    const auto setIcon = [&dialog](const QString& name, Icon symbol) {
+        if (auto* button = dialog.findChild<QToolButton*>(name)) {
+            button->setIcon(desktopIcon(symbol));
+            button->setIconSize(QSize(24, 24));
+            button->setFixedSize(40, 40);
+            button->setAccessibleName(button->toolTip());
+        }
+    };
+    setIcon("backButton", Icon::BackFolder);
+    setIcon("forwardButton", Icon::ForwardFolder);
+    setIcon("toParentButton", Icon::ParentFolder);
+    setIcon("newFolderButton", Icon::NewFolder);
+    setIcon("listModeButton", Icon::ListView);
+    setIcon("detailModeButton", Icon::DetailView);
+
+    if (dialog.exec() != QDialog::Accepted) return {};
+    return dialog.selectedFiles().first();
 }
 
-QString componentName(const ccxvis::Dataset& dataset, int component)
+void addInstalledLegendFonts(QComboBox& selector)
 {
-    if (component == magnitude) return "Magnitude";
-    if (component == mises) return "von Mises";
-    return QString::fromStdString(dataset.components.at(component));
+    // VTK's FreeType file loader opens face zero. List directly usable scalable faces.
+    QProcess fonts;
+    fonts.start("fc-list", {"-f", "%{family[0]}\t%{weight}\t%{slant}\t%{file}\n", ":scalable=true:index=0"});
+    if (!fonts.waitForFinished(2000)) {
+        if (fonts.state() != QProcess::NotRunning) {
+            fonts.kill();
+            fonts.waitForFinished();
+        }
+        return;
+    }
+    if (fonts.exitStatus() != QProcess::NormalExit || fonts.exitCode() != 0) return;
+
+    QMap<QString, std::pair<int, QString>> families;
+    for (const auto& line : QString::fromUtf8(fonts.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
+        const auto fields = line.split('\t');
+        if (fields.size() != 4 || fields[0].isEmpty() || !QFileInfo(fields[3]).isAbsolute()) continue;
+        // Prefer the upright regular face and OpenType/TrueType over other formats at equal weight.
+        const auto suffix = QFileInfo(fields[3]).suffix().toLower();
+        const int score = 2 * std::abs(fields[1].toInt() - 80) + 500 * (fields[2].toInt() != 0) +
+                          (suffix != "ttf" && suffix != "otf" && suffix != "ttc");
+        const auto face = std::make_pair(score, fields[3]);
+        const auto current = families.constFind(fields[0]);
+        if (current == families.cend() || face < current.value()) families.insert(fields[0], face);
+    }
+    for (auto font = families.cbegin(); font != families.cend(); ++font)
+        selector.addItem(font.key(), font.value().second);
 }
 }
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
 {
     setWindowTitle("CCXVis");
+    setWindowIcon(desktopIcon(Icon::Isometric));
     resize(1280, 800);
     reader_.setMaxThreadCount(1);
 
@@ -89,78 +164,117 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
         return menu;
     };
     auto* fileMenu = addMenu("&File", "fileMenu");
-    auto* viewMenu = addMenu("&View", "viewMenu");
     auto* resultMenu = addMenu("&Result", "resultMenu");
     auto* plotMenu = addMenu("&Plot", "plotMenu");
-    auto* optionsMenu = addMenu("&Options", "optionsMenu");
     auto* toolsMenu = addMenu("&Tools", "toolsMenu");
     auto* animateMenu = addMenu("A&nimate", "animateMenu");
+    auto* optionsMenu = addMenu("&Options", "optionsMenu");
 
-    open_ = fileMenu->addAction("Open FRD…");
+    open_ = fileMenu->addAction(desktopIcon(Icon::Open), "Open FRD…");
     open_->setShortcut(QKeySequence::Open);
-    export_ = fileMenu->addAction("Export PNG…");
+    export_ = fileMenu->addAction(desktopIcon(Icon::Export), "Export PNG…");
+    export_->setIconText("PNG");
+    export_->setToolTip("Export the viewport as a PNG image (Ctrl+Shift+S)");
     export_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
     addAction(export_);
 
-    view_ = viewMenu->menuAction();
-    fit_ = viewMenu->addAction("Fit");
+    auto* commands = new ResultsToolbar(this);
+    addToolBar(commands);
+
+    fit_ = commands->addAction(desktopIcon(Icon::Fit), "Fit");
     fit_->setShortcut(QKeySequence(Qt::Key_F));
+    fit_->setToolTip("Fit the entire model (F)");
     addAction(fit_);
+
+    auto* viewMenu = new QMenu("&View", commands);
+    viewMenu->setObjectName("viewMenu");
+    viewMenu->setIcon(desktopIcon(Icon::Isometric));
+    view_ = viewMenu->menuAction();
+    view_->setToolTip("View manipulation · Camera orientation and projection");
+    addToolbarMenu(commands, viewMenu);
+    using CameraPreset = Viewport::CameraPreset;
+    const auto addView = [this, viewMenu](const QString& name, Icon icon, CameraPreset preset) {
+        viewMenu->addAction(desktopIcon(icon), name, this, [this, preset] { viewport_->view(preset); });
+    };
+    addView("Isometric", Icon::Isometric, CameraPreset::Isometric);
+    addView("Front (+Y)", Icon::Front, CameraPreset::Front);
+    addView("Back (−Y)", Icon::Back, CameraPreset::Back);
+    addView("Right (+X)", Icon::Right, CameraPreset::Right);
+    addView("Left (−X)", Icon::Left, CameraPreset::Left);
+    addView("Top (+Z)", Icon::Top, CameraPreset::Top);
+    addView("Bottom (−Z)", Icon::Bottom, CameraPreset::Bottom);
+    viewMenu->addSeparator();
     auto* orthogonal = viewMenu->addAction("Orthogonal");
     orthogonal->setCheckable(true);
     orthogonal->setChecked(true);
-    viewMenu->addSeparator();
 
     result_ = resultMenu->menuAction();
-    stepFrame_ = resultMenu->addAction("Step/Frame…");
-    fields_ = resultMenu->addMenu("Field Output");
+    stepFrame_ = resultMenu->addAction(desktopIcon(Icon::Frames), "Step/Frame…");
+    fields_ = resultMenu->addMenu(desktopIcon(Icon::Legend), "Field Output");
     fields_->setObjectName("fieldsMenu");
     fieldChoices_ = new QActionGroup(fields_);
+    averaging_ = resultMenu->addAction("Integration Point Averaging…", this, &MainWindow::showAveraging);
+    averaging_->setObjectName("integrationAveraging");
 
     plot_ = plotMenu->menuAction();
     plotMenu->setToolTipsVisible(true);
     auto* visualizationGroup = new QActionGroup(plotMenu);
+    auto* styleMenu = new QMenu("Style", commands);
+    styleMenu->setObjectName("displayStyleMenu");
+    styleMenu->setIcon(desktopIcon(Icon::Mesh));
+    style_ = styleMenu->menuAction();
+    style_->setToolTip("Display style · Surface, wireframe and mesh overlays");
+    addToolbarMenu(commands, styleMenu);
     using Mode = Viewport::Visualization;
-    const auto addVisualization = [&](const QString& name, Mode mode) {
-        auto* action = plotMenu->addAction(name, this, [this, mode] { viewport_->setVisualization(mode); });
+    const auto addVisualization = [&](const QString& name, Icon icon, Mode mode) {
+        auto* action = plotMenu->addAction(desktopIcon(icon), name, this, [this, mode] {
+            viewport_->setVisualization(mode);
+        });
+        styleMenu->addAction(action);
         action->setCheckable(true);
         visualizationGroup->addAction(action);
         action->setChecked(mode == Mode::Surface);
     };
-    addVisualization("Surface", Mode::Surface);
-    addVisualization("Edge", Mode::Edge);
-    addVisualization("Mesh", Mode::Mesh);
-    addVisualization("Featured Edge", Mode::FeaturedEdge);
-    addVisualization("Featured Edge with Mesh", Mode::FeaturedEdgeWithMesh);
+    addVisualization("Surface", Icon::Surface, Mode::Surface);
+    addVisualization("Edge", Icon::Edge, Mode::Edge);
+    addVisualization("Mesh", Icon::Mesh, Mode::Mesh);
+    addVisualization("Featured Edge", Icon::FeaturedEdge, Mode::FeaturedEdge);
+    addVisualization("Featured Edge with Mesh", Icon::FeaturedMesh, Mode::FeaturedEdgeWithMesh);
     plotMenu->addSeparator();
-    deform_ = plotMenu->addAction("Show deformation");
+    deform_ = plotMenu->addAction(desktopIcon(Icon::Deform), "Show deformation");
+    deform_->setIconText("Deform");
     deform_->setObjectName("deformation");
     deform_->setCheckable(true);
 
-    auto* commands = addToolBar("Result shortcuts");
-    commands->setObjectName("resultsToolbar");
-    commands->setMovable(false);
-    commands->addAction(fit_);
     commands->addSeparator();
-    auto* frameLabelWidget = new QLabel("Fra&me", commands);
-    step_ = new QComboBox(commands);
-    step_->setObjectName("frames");
-    step_->setAccessibleName("Result frame");
-    step_->setMaxVisibleItems(18);
-    step_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-    step_->setMinimumContentsLength(12);
-    step_->setMaximumWidth(340);
-    frameLabelWidget->setBuddy(step_);
-    commands->addWidget(frameLabelWidget);
-    commands->addWidget(step_);
-    fieldButton_ = new QToolButton(commands);
-    fieldButton_->setObjectName("fieldOutputButton");
-    fieldButton_->setText("Field");
-    fieldButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    fieldButton_->setAutoRaise(true);
-    fieldButton_->setPopupMode(QToolButton::InstantPopup);
-    fieldButton_->setMenu(fields_);
-    commands->addWidget(fieldButton_);
+    const auto addSelector = [commands](const QString& title, const QString& name,
+                                        const QString& accessibleName, int minimumWidth, int maximumWidth) {
+        auto* group = new QWidget(commands);
+        auto* layout = new QVBoxLayout(group);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(3);
+        auto* label = new QLabel(title, group);
+        auto* selector = new QComboBox(group);
+        selector->setObjectName(name);
+        selector->setAccessibleName(accessibleName);
+        selector->setMaxVisibleItems(18);
+        selector->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        selector->setMinimumWidth(minimumWidth);
+        selector->setMaximumWidth(maximumWidth);
+        label->setBuddy(selector);
+        layout->addWidget(label);
+        layout->addWidget(selector);
+        commands->addWidget(group);
+        return selector;
+    };
+    step_ = addSelector("Fra&me", "frames", "Result frame", 248, 340);
+    field_ = addSelector("Fiel&d", "resultField", "Result field", 154, 220);
+    component_ = addSelector("&Component", "resultComponent", "Result component", 142, 200);
+
+    auto* space = new QWidget(commands);
+    space->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    commands->addWidget(space);
+    commands->addSeparator();
 
     options_ = optionsMenu->menuAction();
     optionsMenu->setToolTipsVisible(true);
@@ -183,9 +297,28 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
     scaleOption->setDefaultWidget(scaleRow);
     optionsMenu->addAction(scaleOption);
     scaleOption_ = scaleOption;
+    auto* strength = optionsMenu->addAction("Yield Strength…");
+    strength->setToolTip("Set the uniform strength used for the von Mises factor of safety");
+    connect(optionsMenu, &QMenu::aboutToShow, this, [this, strength] {
+        strength->setEnabled(document_ && !opening_ && !reading_);
+    });
+    connect(strength, &QAction::triggered, this, [this] {
+        bool ok = false;
+        const auto input = QInputDialog::getText(this, "Factor of safety",
+            "Uniform yield strength in model stress units (blank to disable)", QLineEdit::Normal,
+            yieldStrength_ ? QString::number(yieldStrength_, 'g', 15) : QString(), &ok).trimmed();
+        if (!ok) return;
+        const double value = input.toDouble(&ok);
+        if (!input.isEmpty() && (!ok || !std::isfinite(value) || value <= 0)) {
+            QMessageBox::warning(this, "Yield strength", "Enter a positive finite number.");
+            return;
+        }
+        yieldStrength_ = value;
+        if (document_) rebuildFields(step_->currentIndex(), true);
+    });
 
     optionsMenu->addSeparator();
-    auto* palettes = optionsMenu->addMenu("Colormap");
+    auto* palettes = optionsMenu->addMenu(desktopIcon(Icon::Palette), "Colormap");
     palettes->setObjectName("colormapMenu");
     auto* paletteGroup = new QActionGroup(palettes);
     using ColorMap = Viewport::ColorMap;
@@ -202,61 +335,133 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
     addPalette("Jet", ColorMap::Jet);
     addPalette("Plasma", ColorMap::Plasma);
 
-    auto* colorScale = optionsMenu->addMenu("Color scale");
-    colorScale->setObjectName("colorScaleMenu");
-    auto* colorScaleGroup = new QActionGroup(colorScale);
-    auto* continuous = colorScale->addAction("Continuous");
-    auto* discrete = colorScale->addAction("Discrete");
-    for (auto* action : {continuous, discrete}) {
-        action->setCheckable(true);
-        colorScaleGroup->addAction(action);
+    auto* backgrounds = optionsMenu->addMenu("Background Color");
+    backgrounds->setObjectName("backgroundColorMenu");
+    auto* backgroundChoices = new QActionGroup(backgrounds);
+    for (const auto& [name, shade] : std::array<std::pair<const char*, int>, 10>{{
+            {"White", 255}, {"White Smoke", 245}, {"Gainsboro", 220}, {"Light Gray", 190},
+            {"Silver", 160}, {"Gray", 128}, {"Dark Gray", 96}, {"Dim Gray", 64},
+            {"Charcoal", 32}, {"Black", 0}}}) {
+        auto* preset = backgrounds->addAction(name, this, [this, shade] { viewport_->setBackgroundShade(shade); });
+        QPixmap swatch(18, 14);
+        swatch.fill(QColor(112, 112, 112));
+        {
+            QPainter painter(&swatch);
+            painter.fillRect(1, 1, 16, 12, QColor(shade, shade, shade));
+        }
+        preset->setIcon(QIcon(swatch));
+        preset->setCheckable(true);
+        backgroundChoices->addAction(preset);
+        preset->setChecked(shade == Viewport::defaultBackgroundShade);
     }
-    continuous->setChecked(true);
 
-    auto* stepsRow = new QWidget;
-    auto* stepsLayout = new QHBoxLayout(stepsRow);
-    stepsLayout->setContentsMargins(12, 4, 12, 4);
-    auto* stepsLabel = new QLabel("&Steps", stepsRow);
-    auto* colorSteps = new QSpinBox(stepsRow);
+    auto* legendMenu = optionsMenu->addMenu(desktopIcon(Icon::Legend), "Legend");
+    legendMenu->setObjectName("legendMenu");
+    auto* legendSettings = new QWidget;
+    auto* legendLayout = new QFormLayout(legendSettings);
+    legendLayout->setContentsMargins(12, 6, 12, 6);
+    auto* legendScale = new QComboBox(legendSettings);
+    legendScale->setObjectName("legendScale");
+    legendScale->setAccessibleName("Legend scale");
+    legendScale->addItem("Continuous", false);
+    legendScale->addItem("Discrete", true);
+    auto* colorSteps = new QSpinBox(legendSettings);
     colorSteps->setObjectName("colorSteps");
     colorSteps->setAccessibleName("Number of color steps");
+    colorSteps->setToolTip("Divide the contour range into this many equal-width bands");
     colorSteps->setRange(Viewport::minimumColorSteps, Viewport::maximumColorSteps);
     colorSteps->setValue(11);
     colorSteps->setKeyboardTracking(false);
-    stepsLabel->setBuddy(colorSteps);
-    stepsLayout->addWidget(stepsLabel);
-    stepsLayout->addWidget(colorSteps, 1);
-    auto* stepsOption = new QWidgetAction(colorScale);
-    stepsOption->setDefaultWidget(stepsRow);
-    stepsOption->setEnabled(false);
-    colorScale->addAction(stepsOption);
-    connect(discrete, &QAction::toggled, this, [this, colorSteps, stepsOption](bool enabled) {
-        stepsOption->setEnabled(enabled);
-        viewport_->setColorSteps(enabled ? std::optional{colorSteps->value()} : std::nullopt);
+    colorSteps->setEnabled(false);
+    auto* legendFont = new QComboBox(legendSettings);
+    legendFont->setObjectName("legendFontFamily");
+    legendFont->setAccessibleName("Legend font");
+    legendFont->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    legendFont->setMinimumContentsLength(19);
+    legendFont->addItem("Built-in Sans");
+    addInstalledLegendFonts(*legendFont);
+    auto* legendSize = new QSpinBox(legendSettings);
+    legendSize->setObjectName("legendFontSize");
+    legendSize->setAccessibleName("Legend font size");
+    legendSize->setSuffix(" pt");
+    legendSize->setRange(Viewport::minimumLegendFontSize, Viewport::maximumLegendFontSize);
+    legendSize->setValue(Viewport::defaultLegendFontSize);
+    legendSize->setKeyboardTracking(false);
+    legendLayout->addRow("Scale", legendScale);
+    legendLayout->addRow("Steps", colorSteps);
+    legendLayout->addRow("Font", legendFont);
+    legendLayout->addRow("Size", legendSize);
+    auto* legendOption = new QWidgetAction(legendMenu);
+    legendOption->setDefaultWidget(legendSettings);
+    legendMenu->addAction(legendOption);
+    const auto updateLegendScale = [this, legendScale, colorSteps] {
+        const bool discrete = legendScale->currentData().toBool();
+        colorSteps->setEnabled(discrete);
+        viewport_->setColorSteps(discrete ? std::optional{colorSteps->value()} : std::nullopt);
+    };
+    connect(legendScale, qOverload<int>(&QComboBox::currentIndexChanged), this, updateLegendScale);
+    connect(colorSteps, qOverload<int>(&QSpinBox::valueChanged), this, updateLegendScale);
+    connect(legendFont, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, legendFont] {
+        viewport_->setLegendFontFile(legendFont->currentData().toString());
     });
-    connect(colorSteps, qOverload<int>(&QSpinBox::valueChanged), this, [this, discrete](int count) {
-        if (discrete->isChecked()) viewport_->setColorSteps(count);
+    connect(legendSize, qOverload<int>(&QSpinBox::valueChanged), this, [this](int points) {
+        viewport_->setLegendFontSize(points);
     });
 
-    auto* xyPlot = toolsMenu->addAction("XY Plot…");
+    probeAction_ = toolsMenu->addAction(desktopIcon(Icon::Probe), "Probe");
+    probeAction_->setToolTip("Probe a node's coordinates and result value");
+    probeAction_->setCheckable(true);
+    sectionAction_ = toolsMenu->addAction(desktopIcon(Icon::Section), "Section View");
+    sectionAction_->setObjectName("sectionView");
+    sectionAction_->setIconText("Section");
+    sectionAction_->setToolTip("Cut the model with a section plane");
+    sectionAction_->setCheckable(true);
+    toolsMenu->addSeparator();
+    auto* xyPlot = toolsMenu->addAction(desktopIcon(Icon::Chart), "XY Plot…");
     xyPlot->setObjectName("xyPlot");
     connect(xyPlot, &QAction::triggered, this, [this] {
         const auto files = QFileDialog::getOpenFileNames(this, "Open XY Plot", {},
-            "Plot data (*.csv *.CSV *.dat *.DAT *.txt *.TXT);;All files (*)");
+            "Plot data (*.csv *.CSV *.dat *.DAT *.sta *.STA *.cvg *.CVG *.txt *.TXT);;All files (*)");
         for (const auto& file : files) openCurvePlot(this, file);
     });
-    animate_ = animateMenu->addAction("Contour Animation…", this, &MainWindow::showAnimation);
+    modifyDeck_ = toolsMenu->addAction(desktopIcon(Icon::Edit), "&Modify input deck…");
+    modifyDeck_->setObjectName("modifyInputDeck");
+    animate_ = animateMenu->addAction(desktopIcon(Icon::Animate), "Contour Animation…",
+                                       this, &MainWindow::showAnimation);
     animate_->setObjectName("contourAnimation");
-    probeAction_ = toolsMenu->addAction("Probe");
-    probeAction_->setCheckable(true);
-    sectionAction_ = toolsMenu->addAction("Section View");
-    sectionAction_->setObjectName("sectionView");
-    sectionAction_->setCheckable(true);
+    animate_->setIconText("Animate");
+    animate_->setToolTip("Preview contour animation or export an MP4");
+
+    commands->addAction(deform_);
+    commands->addAction(sectionAction_);
+    commands->addAction(probeAction_);
+    commands->addSeparator();
+    commands->addAction(animate_);
+    commands->addAction(export_);
 
     viewport_ = new Viewport(this);
     viewport_->setObjectName("viewport");
     viewport_->setAccessibleName("Simulation results viewport");
     setCentralWidget(viewport_);
+    setupResultTools(plotMenu, animateMenu);
+
+    auto* welcome = new QWidget(viewport_);
+    welcome->setObjectName("openResultsPrompt");
+    auto* welcomeLayout = new QVBoxLayout(welcome);
+    welcomeLayout->setSpacing(20);
+    auto* mesh = new QLabel(welcome);
+    mesh->setPixmap(ccxvis::meshIllustration());
+    welcomeLayout->addWidget(mesh, 0, Qt::AlignCenter);
+    auto* start = new QToolButton(welcome);
+    start->setObjectName("openResultsButton");
+    start->setDefaultAction(open_);
+    start->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    start->setIconSize(QSize(22, 22));
+    start->setCursor(Qt::PointingHandCursor);
+    start->setToolTip("Open CalculiX results (Ctrl+O)");
+    welcomeLayout->addWidget(start, 0, Qt::AlignCenter);
+    auto* viewportLayout = new QVBoxLayout(viewport_);
+    viewportLayout->addWidget(welcome, 0, Qt::AlignCenter);
 
     sectionBar_ = new QToolBar("Section View", this);
     sectionBar_->setObjectName("sectionControls");
@@ -306,20 +511,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
     probe_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     statusBar()->addPermanentWidget(probe_);
 
-    const auto addView = [this, viewMenu](const QString& name, ccxvis::Point direction, ccxvis::Point up) {
-        viewMenu->addAction(name, this, [this, direction, up] { viewport_->view(direction, up); });
-    };
-    addView("Isometric", {1, 1, 1}, {0, 0, 1});
-    addView("Front (+Y)", {0, 1, 0}, {0, 0, 1});
-    addView("Back (−Y)", {0, -1, 0}, {0, 0, 1});
-    addView("Right (+X)", {1, 0, 0}, {0, 0, 1});
-    addView("Left (−X)", {-1, 0, 0}, {0, 0, 1});
-    addView("Top (+Z)", {0, 0, 1}, {0, 1, 0});
-    addView("Bottom (−Z)", {0, 0, -1}, {0, 1, 0});
-
     connect(open_, &QAction::triggered, this, [this] {
-        const auto file = QFileDialog::getOpenFileName(this, "Open CalculiX results", {}, "FRD results (*.frd *.FRD)");
+        const auto file = chooseFrdFile(this);
         if (!file.isEmpty()) openFile(file);
+    });
+    connect(modifyDeck_, &QAction::triggered, this, [this] {
+        ccxvis::InputDeckEditor editor(inputDeck_, this);
+        editor.exec();
     });
     connect(fit_, &QAction::triggered, viewport_, &Viewport::fit);
     connect(orthogonal, &QAction::toggled, viewport_, &Viewport::setOrthogonal);
@@ -345,6 +543,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
     });
     connect(step_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, [this](int frame) { rebuildFields(frame, true); });
+    connect(field_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        if (auto* group = field_->currentData().value<QMenu*>()) group->actions().front()->trigger();
+    });
+    connect(component_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        if (auto* item = component_->currentData().value<QAction*>()) item->trigger();
+    });
     connect(deform_, &QAction::toggled, this, &MainWindow::updateDeformation);
     connect(scale_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, &MainWindow::updateDeformation);
 
@@ -375,7 +579,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
         applySection(true);
     });
 
-    connect(&importer_, &QFutureWatcher<Import>::finished, this, [this] {
+    connect(&importer_, &QFutureWatcher<Import>::finished, this, [this, welcome] {
         opening_ = false;
         auto import = importer_.result();
         if (!import.document) {
@@ -386,8 +590,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
             return;
         }
         sectionAction_->setChecked(false);
+        welcome->hide();
         section_.reset();
         document_ = std::move(import.document);
+        frdPath_ = import.filename;
+        yieldStrength_ = 0;
+        inputDeck_ = std::move(import.inputDeck);
         setWindowTitle(QFileInfo(import.filename).fileName() + " — CCXVis");
         viewport_->setMesh(document_->mesh());
         displayed_ = {};
@@ -398,12 +606,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
         {
             const QSignalBlocker blocker(step_);
             step_->clear();
-            const auto& frames = document_->frames();
-            for (std::size_t i = 0; i < frames.size(); ++i) {
-                auto label = frameLabel(frames[i], i);
-                if (step_->findText(label) >= 0) label += QString(" · Frame %1").arg(i + 1);
-                step_->addItem(label);
-            }
+            step_->addItems(ccxvis::frameLabels(document_->frames()));
         }
         rebuildFields(step_->currentIndex(), false, false);
         if (import.initial.selection.frame >= 0) {
@@ -411,6 +614,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent)
         } else {
             statusBar()->showMessage(document_->skippedDatasets() ?
                 "Mesh loaded · No supported nodal fields" : "Mesh loaded");
+        }
+        if (inputDeck_.path.isEmpty() || !inputDeck_.error.isEmpty()) {
+            const auto notice = inputDeck_.error.isEmpty() ? QString("No matching input deck") : inputDeck_.error;
+            statusBar()->showMessage(statusBar()->currentMessage() + " · " + notice);
         }
         updateProbe();
         updateControls();
@@ -464,9 +671,9 @@ void MainWindow::openFile(const QString& path)
             if (!document.frames().empty()) {
                 const auto id = document.frames().front().datasets.front();
                 const auto& dataset = document.datasets()[id];
-                int component = 0;
-                if (ccxvis::displacementComponents(dataset)) component = magnitude;
-                else if (ccxvis::canComputeMises(dataset)) component = mises;
+                const auto choices = ccxvis::derivedChoices(dataset);
+                const int component = choices.empty() || dataset.field == "CONTACT" ?
+                    0 : static_cast<int>(choices.front().kind);
                 result.initial = readResult(document, {0, id, component});
                 if (!result.initial.error.isEmpty()) {
                     result.error = result.initial.error;
@@ -477,56 +684,79 @@ void MainWindow::openFile(const QString& path)
         } catch (const std::exception& error) {
             result.error = QString::fromLocal8Bit(error.what());
         }
+        if (result.document) result.inputDeck = ccxvis::readCompanionInputDeck(filename);
         return result;
     }));
 }
 
 void MainWindow::rebuildFields(int frame, bool preserve, bool load)
 {
-    const QSignalBlocker blockFrame(step_);
+    const QSignalBlocker blockFrame(step_), blockField(field_), blockComponent(component_);
     step_->setCurrentIndex(frame);
     step_->setToolTip(step_->currentText());
+    field_->clear();
+    component_->clear();
+    field_->setToolTip({});
+    component_->setToolTip({});
     for (auto* action : fields_->actions()) delete action->menu();
-    fieldButton_->setText("Field");
     if (!document_ || frame < 0) return;
     QAction* first = nullptr;
+    QAction* firstInPreviousField = nullptr;
     QAction* previous = nullptr;
     const auto& datasets = document_->datasets();
     const auto selection = load && reading_ && fieldDocument_.lock() == document_ ?
         nextSelection_ : displayed_.selection;
+    const auto* previousDataset = preserve && selection.frame >= 0 ? &datasets.at(selection.dataset) : nullptr;
+    const auto previousComponent = previousDataset ? componentName(*previousDataset, selection.component) : QString{};
     for (const auto id : document_->frames().at(frame).datasets) {
         const auto& dataset = datasets[id];
+        const bool sameField = previousDataset && dataset.field == previousDataset->field;
         auto* group = fields_->addMenu(fieldName(dataset.field));
+        group->menuAction()->setData(QVariant::fromValue<qulonglong>(id));
+        field_->addItem(group->title(), QVariant::fromValue(group));
         const auto add = [&](int index) {
-            auto* item = group->addAction(componentName(dataset, index), this,
-                                          [this, id, index] { selectField(id, index); });
+            auto* item = group->addAction(componentName(dataset, index));
+            item->setData(index);
             item->setCheckable(true);
             fieldChoices_->addAction(item);
+            connect(item, &QAction::triggered, this, [this, item] { selectField(item); });
             if (!first) first = item;
-            if (preserve && selection.frame >= 0 &&
-                dataset.field == datasets[selection.dataset].field &&
-                item->text() == componentName(datasets[selection.dataset], selection.component))
-                previous = item;
+            if (sameField) {
+                if (!firstInPreviousField) firstInPreviousField = item;
+                if (item->text() == previousComponent) previous = item;
+            }
         };
-        if (ccxvis::displacementComponents(dataset)) add(magnitude);
-        if (ccxvis::canComputeMises(dataset)) add(mises);
-        for (std::size_t i = 0; i < dataset.components.size(); ++i) add(static_cast<int>(i));
+        const auto raw = [&] {
+            for (std::size_t i = 0; i < dataset.components.size(); ++i) add(static_cast<int>(i));
+        };
+        if (dataset.field == "CONTACT") raw();
+        for (const auto& choice : ccxvis::derivedChoices(dataset))
+            if (choice.kind != ccxvis::Derived::Safety || yieldStrength_ > 0)
+                add(static_cast<int>(choice.kind));
+        if (dataset.field != "CONTACT") raw();
     }
-    if (auto* item = previous ? previous : first) {
-        if (load) {
-            item->trigger();
-        } else {
-            item->setChecked(true);
-            fieldButton_->setText("Field · " + item->text());
-        }
-    }
+    auto* preferred = previous ? previous : firstInPreviousField;
+    if (auto* item = preferred ? preferred : first) selectField(item, load);
 }
 
-void MainWindow::selectField(std::size_t dataset, int component)
+void MainWindow::selectField(QAction* choice, bool load)
 {
     if (opening_ || animationActive_) return;
-    fieldButton_->setText("Field · " + componentName(document_->datasets().at(dataset), component));
-    nextSelection_ = {step_->currentIndex(), dataset, component};
+    const QSignalBlocker blockField(field_), blockComponent(component_);
+    auto* group = static_cast<QMenu*>(choice->parent());
+    const auto choices = group->actions();
+    field_->setCurrentIndex(field_->findData(QVariant::fromValue(group)));
+    if (component_->itemData(0).value<QAction*>() != choices.front()) {
+        component_->clear();
+        for (auto* item : choices) component_->addItem(item->text(), QVariant::fromValue(item));
+    }
+    component_->setCurrentIndex(component_->findData(QVariant::fromValue(choice)));
+    field_->setToolTip(field_->currentText());
+    component_->setToolTip(component_->currentText());
+    choice->setChecked(true);
+    if (!load) return;
+    const auto dataset = static_cast<std::size_t>(group->menuAction()->data().toULongLong());
+    nextSelection_ = {step_->currentIndex(), dataset, choice->data().toInt(), yieldStrength_};
     queued_ = true;
     if (!reading_) fetchResult();
 }
@@ -554,32 +784,9 @@ MainWindow::Result MainWindow::readResult(ccxvis::FrdDocument& document, Selecti
     const auto& metadata = document.datasets().at(selection.dataset);
     result.name = fieldName(metadata.field) + " · " + componentName(metadata, selection.component);
     try {
-        auto values = document.readField(selection.dataset);
-        if (selection.component < 0)
-            result.scalars = ccxvis::derive(metadata, values, selection.component == magnitude ?
-                                         ccxvis::Derived::Magnitude : ccxvis::Derived::Mises);
-        const auto displacement = document.frames().at(selection.frame).displacement;
-        if (readDisplacements && displacement) {
-            const auto xyz = *ccxvis::displacementComponents(document.datasets()[*displacement]);
-            try {
-                auto vectors = *displacement == selection.dataset ?
-                    ccxvis::FieldValues{} : document.readField(*displacement);
-                const auto& channels = *displacement == selection.dataset ? values.components : vectors.components;
-                const auto size = document.mesh().nodes.size();
-                for (std::size_t i = 0; i < size; ++i) {
-                    const ccxvis::Point point{channels[xyz[0]][i], channels[xyz[1]][i], channels[xyz[2]][i]};
-                    if (!std::all_of(point.begin(), point.end(), [](double v) { return std::isfinite(v); })) {
-                        result.displacements.clear();
-                        break;
-                    }
-                    result.displacements.push_back(point);
-                }
-            } catch (const std::runtime_error&) {
-                // The selected scalar field remains viewable if its companion cannot be read.
-            }
-        }
-        if (selection.component >= 0)
-            result.scalars = std::move(values.components.at(selection.component));
+        auto values = ccxvis::readContourValues(document, selection, readDisplacements);
+        result.scalars = std::move(values.scalars);
+        result.displacements = std::move(values.displacements);
     } catch (const std::exception& error) {
         result.error = QString::fromLocal8Bit(error.what());
     }
@@ -588,6 +795,7 @@ MainWindow::Result MainWindow::readResult(ccxvis::FrdDocument& document, Selecti
 
 void MainWindow::showResult(Result result)
 {
+    viewport_->clearOverlay();
     displayed_ = std::move(result);
     viewport_->setResult(displayed_.scalars, displayed_.name);
     updateDeformation();
@@ -595,7 +803,13 @@ void MainWindow::showResult(Result result)
         .arg(document_->mesh().nodes.size()).arg(document_->mesh().elements.size());
     if (document_->skippedDatasets())
         message += QString(" · %1 unsupported result blocks").arg(document_->skippedDatasets());
-    if (std::none_of(displayed_.scalars.begin(), displayed_.scalars.end(),
+    if (document_->extraElements()) message += " · More elements than declared in FRD header";
+    const auto& field = document_->datasets().at(displayed_.selection.dataset);
+    if (displayed_.selection.component == static_cast<int>(ccxvis::Derived::Safety))
+        message += QString(" · Yield strength %1").arg(displayed_.selection.yieldStrength);
+    if (field.offMeshRows) message += QString(" · %1 rows outside mesh ignored").arg(field.offMeshRows);
+    if (field.empty) message += " · Empty result block in FRD";
+    else if (std::none_of(displayed_.scalars.begin(), displayed_.scalars.end(),
                      [](double value) { return std::isfinite(value); }))
         message += " · No values for this component";
     statusBar()->showMessage(message);
@@ -607,6 +821,7 @@ void MainWindow::updateDeformation()
     if (!document_) return;
     bool active = deform_->isChecked() && !displayed_.displacements.empty();
     if (active || warped_) {
+        viewport_->clearOverlay();
         const auto& mesh = document_->mesh();
         std::vector<ccxvis::Point> positions;
         if (active && !ccxvis::deformPositions(mesh, displayed_.displacements, scale_->value(), &positions)) {
@@ -700,26 +915,34 @@ void MainWindow::updateControls()
     const bool busy = opening_ || reading_ || animationActive_;
     const bool editable = present && !animationActive_;
     open_->setEnabled(!opening_ && !animationActive_);
+    modifyDeck_->setEnabled(editable && !opening_ && !inputDeck_.path.isEmpty() && inputDeck_.error.isEmpty());
+    modifyDeck_->setStatusTip(inputDeck_.path.isEmpty() ?
+        QString("Open an FRD with a same-named input deck beside it") : inputDeck_.path);
     const bool canChooseFrame = editable && !opening_ && step_->count() > 0;
-    const bool canChooseField = editable && !opening_ && !fields_->isEmpty();
+    const bool canChooseField = editable && !opening_ && field_->count() > 0;
     step_->setEnabled(canChooseFrame);
     stepFrame_->setEnabled(canChooseFrame);
     fields_->menuAction()->setEnabled(canChooseField);
-    fieldButton_->setEnabled(canChooseField);
-    result_->setEnabled(canChooseFrame || canChooseField);
+    field_->setEnabled(canChooseField);
+    component_->setEnabled(canChooseField && component_->count() > 0);
+    averaging_->setEnabled(present && !busy && !document_->mesh().elements.empty());
+    result_->setEnabled(canChooseFrame || canChooseField || averaging_->isEnabled());
     view_->setEnabled(editable);
+    style_->setEnabled(editable);
     fit_->setEnabled(editable);
     plot_->setEnabled(editable);
-    options_->setEnabled(editable);
+    options_->setEnabled(!animationActive_);
     sectionAction_->setEnabled(editable && !opening_);
     sectionBar_->setEnabled(editable);
     export_->setEnabled(present && !busy);
     probeAction_->setEnabled(present && !busy);
     viewport_->setProbing(present && !busy && probeAction_->isChecked());
     deform_->setEnabled(!busy && !displayed_.displacements.empty());
-    deform_->setToolTip(displayed_.displacements.empty() ? "This frame needs a complete displacement field." : QString{});
+    deform_->setToolTip(displayed_.displacements.empty() ? "This frame needs a complete displacement field."
+                                                        : "Show the deformed mesh");
     scaleOption_->setEnabled(deform_->isEnabled() && deform_->isChecked());
     animate_->setEnabled(present && !opening_ && !reading_ && displayed_.selection.frame >= 0);
+    updateResultTools(present && !busy && displayed_.selection.frame >= 0);
     refreshAnimation();
 }
 

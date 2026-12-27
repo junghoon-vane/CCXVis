@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace ccxvis {
 namespace {
@@ -15,15 +16,49 @@ bool sameSeries(const Frame& frame, const Frame& active)
 std::optional<int> matchedComponent(const Dataset& dataset, const Dataset& active, int component)
 {
     if (dataset.field != active.field || dataset.complex != active.complex) return std::nullopt;
-    if (component == magnitudeComponent)
-        return displacementComponents(dataset) ? std::optional{component} : std::nullopt;
-    if (component == misesComponent)
-        return canComputeMises(dataset) ? std::optional{component} : std::nullopt;
+    if (component < 0) {
+        for (const auto& choice : derivedChoices(dataset))
+            if (static_cast<int>(choice.kind) == component) return component;
+        return std::nullopt;
+    }
     const auto found = std::find(dataset.components.begin(), dataset.components.end(),
                                  active.components.at(component));
     if (found == dataset.components.end()) return std::nullopt;
     return static_cast<int>(found - dataset.components.begin());
 }
+}
+
+ContourValues readContourValues(FrdDocument& document, ContourSelection selection, bool readDisplacements)
+{
+    ContourValues result;
+    auto values = document.readField(selection.dataset);
+    const auto displacement = document.frames().at(selection.frame).displacement;
+    if (readDisplacements && displacement) {
+        const auto xyz = *displacementComponents(document.datasets().at(*displacement));
+        try {
+            const auto vectors = *displacement == selection.dataset ?
+                FieldValues{} : document.readField(*displacement);
+            const auto& channels = *displacement == selection.dataset ? values.components : vectors.components;
+            const auto count = document.mesh().nodes.size();
+            result.displacements.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const Point point{channels[xyz[0]][i], channels[xyz[1]][i], channels[xyz[2]][i]};
+                if (!std::all_of(point.begin(), point.end(), [](double v) { return std::isfinite(v); })) {
+                    result.displacements.clear();
+                    break;
+                }
+                result.displacements.push_back(point);
+            }
+        } catch (const std::runtime_error&) {
+            // The selected scalar field remains viewable if its companion cannot be read.
+        }
+    }
+    if (selection.component >= 0)
+        result.scalars = std::move(values.components.at(selection.component));
+    else
+        result.scalars = derive(document.datasets().at(selection.dataset), values,
+                                static_cast<Derived>(selection.component), selection.yieldStrength);
+    return result;
 }
 
 ContourSequence compatibleFrames(const std::vector<Frame>& frames, const std::vector<Dataset>& datasets,
@@ -38,7 +73,7 @@ ContourSequence compatibleFrames(const std::vector<Frame>& frames, const std::ve
         const auto before = sequence.frames.size();
         for (const auto id : frames[i].datasets) {
             if (auto component = matchedComponent(datasets[id], dataset, active.component)) {
-                sequence.frames.push_back({i, id, *component});
+                sequence.frames.push_back({i, id, *component, active.yieldStrength});
                 break;
             }
         }

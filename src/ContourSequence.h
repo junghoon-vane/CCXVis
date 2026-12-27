@@ -5,19 +5,27 @@
 
 namespace ccxvis {
 
-inline constexpr int magnitudeComponent = -1;
-inline constexpr int misesComponent = -2;
+inline constexpr int magnitudeComponent = static_cast<int>(Derived::Magnitude);
+inline constexpr int misesComponent = static_cast<int>(Derived::Mises);
 
 struct ContourSelection {
     int frame = -1;
     std::size_t dataset = 0;
     int component = 0;
+    double yieldStrength = 0;
 };
 
 struct ContourSequence {
     std::vector<ContourSelection> frames;
     std::size_t missing = 0;
 };
+
+struct ContourValues {
+    std::vector<double> scalars;
+    std::vector<Point> displacements;
+};
+
+ContourValues readContourValues(FrdDocument& document, ContourSelection selection, bool readDisplacements);
 
 ContourSequence compatibleFrames(const std::vector<Frame>& frames, const std::vector<Dataset>& datasets,
                                  ContourSelection active);

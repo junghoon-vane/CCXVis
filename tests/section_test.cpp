@@ -178,6 +178,21 @@ void testDiscreteLegend()
     Viewport viewport;
     viewport.renderWindow()->SetSize(600, 600);
     viewport.setMesh(solid(1));
+    std::vector<ccxvis::Point> velocity(8,{1,0,0});
+    require(viewport.setOverlay(velocity,Viewport::Overlay::Streamlines), "Uniform velocity produces streamlines");
+    auto* flowActors = viewport.renderWindow()->GetRenderers()->GetFirstRenderer()->GetActors();
+    flowActors->InitTraversal();
+    vtkActor* flow = nullptr;
+    while (auto* actor = flowActors->GetNextActor()) flow = actor;
+    const auto* bounds = flow->GetBounds();
+    require(bounds[0] < .15 && bounds[1] > .85 && near(bounds[2],.5) && near(bounds[5],.5),
+            "Streamlines follow the uniform velocity in both directions");
+    velocity[0][0] = std::numeric_limits<double>::quiet_NaN();
+    require(!viewport.setOverlay(velocity,Viewport::Overlay::Streamlines), "No flow through a missing velocity");
+    require(viewport.setOverlay(std::vector<ccxvis::Point>(8,{1,0,0}),Viewport::Overlay::Arrows),
+            "Vector arrow overlay");
+    require(!viewport.setOverlay(std::vector<ccxvis::Point>(8,{0,0,0}),Viewport::Overlay::Axes),
+            "No glyphs for zero vectors");
     viewport.setColorMap(Viewport::ColorMap::Viridis);
     viewport.setColorSteps(11);
     viewport.setResult({13., 14., 15., 16., 17., 18., 19., 25.}, "Test range");

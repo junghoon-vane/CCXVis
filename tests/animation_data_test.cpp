@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "ContourSequence.h"
+#include "Harmonics.h"
+#include <QSlider>
+#include <QCheckBox>
+#include "DesktopTheme.h"
 #include "MovieExport.h"
 #include "MainWindow.h"
 #include "Viewport.h"
@@ -106,6 +110,53 @@ void fixedRange()
             "A blank frame still displays the fixed animation legend");
     viewport.setResult({4, 5}, "Displacement");
     require(range[0] == 4 && range[1] == 5, "Ordinary result display restores its automatic range");
+}
+
+void harmonicPlayback()
+{
+    QTemporaryDir directory;
+    const auto path = directory.filePath("cycle.frd");
+    {
+        std::ofstream out(QFile::encodeName(path).constData());
+        out << "    1C\n    2C\n";
+        const auto row = [&](int id, int x) {
+            out << " -1" << std::setw(5) << id << std::setw(12) << x << std::setw(12) << 0
+                << std::setw(12) << 0 << '\n';
+        };
+        row(1,0);
+        row(2,1);
+        out << " -3\n";
+        for (const auto* name : {"DISP","DISPI"}) {
+            out << "  100C   101           1\n -4  " << std::left << std::setw(8) << name << std::right
+                << "    3    1\n -5  D1          1    2\n -5  D2          1    2\n -5  D3          1    2\n";
+            row(1,0);
+            row(2, std::string(name)=="DISP" ? 3 : 4);
+            out << " -3\n";
+        }
+        out << " 9999\n";
+    }
+    auto doc = ccxvis::FrdDocument::open(path.toStdString());
+    auto values = ccxvis::readHarmonics(doc, ccxvis::harmonicField(doc,0,1).value());
+    const auto p = values.at(0).at(1);
+    require(p.amplitude==5 && std::abs(p.at(0)-3)<1e-10 && std::abs(p.at(90)+4)<1e-10,
+            "Complex components use real*cos - imaginary*sin");
+    MainWindow window;
+    window.openFile(path);
+    auto* action = window.findChild<QAction*>("harmonicResponse");
+    await([&]{return action && action->isEnabled();}, "Paired field enables harmonic preview");
+    auto* viewport = dynamic_cast<Viewport*>(window.centralWidget());
+    const auto saved = viewport->sectionBounds(Viewport::SectionAxis::X);
+    bool changed = false;
+    QTimer::singleShot(0,&window,[&]{
+        auto* dialog = window.findChild<QDialog*>("harmonicDialog");
+        dialog->findChild<QCheckBox*>()->setChecked(true);
+        dialog->findChild<QSlider*>()->setValue(90);
+        changed = viewport->sectionBounds(Viewport::SectionAxis::X) != saved;
+        dialog->reject();
+    });
+    action->trigger();
+    require(changed && viewport->sectionBounds(Viewport::SectionAxis::X) == saved && viewport->isEnabled(),
+            "Closing a harmonic preview restores the original positions");
 }
 
 void playback()
@@ -283,9 +334,11 @@ void encoder()
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
+    ccxvis::applyDesktopTheme(app);
     try {
         matching();
         fixedRange();
+        harmonicPlayback();
         playback();
         encoder();
     } catch (const std::exception& error) {

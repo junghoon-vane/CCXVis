@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "CurvePlot.h"
 #include "CurveData.h"
+#include "InputDeckEditor.h"
+#include "ShellGeometry.h"
+#include <QDir>
 
 #include <QComboBox>
 #include <QDialog>
@@ -9,12 +12,14 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -26,7 +31,7 @@
 namespace {
 QColor seriesColor(int index)
 {
-    return QColor::fromHsv((215 + (index % 360) * 137) % 360, 205, 220);
+    return QColor::fromHsv((215 + (index % 360) * 137) % 360, 205, 160);
 }
 
 QIcon legendKey(const QColor& color)
@@ -276,6 +281,8 @@ public:
         resize(1050, 610);
 
         auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(16, 14, 16, 14);
+        layout->setSpacing(10);
         auto* controls = new QHBoxLayout;
         auto* selector = new QFormLayout;
         x_ = new QComboBox(this);
@@ -284,11 +291,43 @@ public:
         x_->setMinimumContentsLength(22);
         selector->addRow("&X axis", x_);
         controls->addLayout(selector, 1);
+        if (std::any_of(data_.series.begin(), data_.series.end(),
+                        [](const auto& s){ return s.integrationPoint > 0; })) {
+            auto* means = new QPushButton("Add IP Means", this);
+            means->setToolTip("Add the arithmetic mean of each element’s integration points at each recorded time");
+            controls->addWidget(means);
+            connect(means, &QPushButton::clicked, this, [this,means,file] {
+                const auto first = data_.series.size();
+                const QSignalBlocker blocker(y_);
+                std::vector<ccxvis::CurveSeries> seriesToAdd;
+                try {
+                    QFile log(file.absoluteDir().filePath(file.completeBaseName()+".12d"));
+                    const auto expansion = log.open(QIODevice::ReadOnly) ? log.readAll() : QByteArray{};
+                    const auto deck = ccxvis::readCompanionInputDeck(file.absoluteFilePath());
+                    const auto shells = ccxvis::ShellGeometry::read(deck.bytes,expansion);
+                    seriesToAdd = ccxvis::elementMeanSeries(data_,&shells);
+                } catch (const std::exception& error) {
+                    QMessageBox::warning(this,"Could not average integration points",QString::fromUtf8(error.what()));
+                    return;
+                }
+                for (auto& series : seriesToAdd) {
+                    data_.series.push_back(std::move(series));
+                    addSeries(data_.series.size()-1, false);
+                }
+                means->setEnabled(false);
+                if (data_.series.size() > first) {
+                    y_->item(first)->setCheckState(Qt::Checked);
+                    y_->scrollToItem(y_->item(first));
+                    refresh();
+                }
+            });
+        }
         auto* reset = new QPushButton("Reset View", this);
         controls->addWidget(reset);
         layout->addLayout(controls);
 
         auto* body = new QHBoxLayout;
+        body->setSpacing(12);
         chart_ = new PlotCanvas(this);
         body->addWidget(chart_, 1);
         auto* legend = new QVBoxLayout;
@@ -300,6 +339,14 @@ public:
         y_->setMaximumWidth(310);
         y_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         label->setBuddy(y_);
+        auto* filter = new QLineEdit(this);
+        filter->setClearButtonEnabled(true);
+        filter->setPlaceholderText("Filter by set, element, IP or component");
+        connect(filter, &QLineEdit::textChanged, this, [this](const QString& query) {
+            for (int i = 0; i < y_->count(); ++i)
+                y_->item(i)->setHidden(!y_->item(i)->text().contains(query, Qt::CaseInsensitive));
+        });
+        legend->addWidget(filter);
         legend->addWidget(y_);
         body->addLayout(legend);
         layout->addLayout(body, 1);
@@ -309,14 +356,8 @@ public:
         layout->addWidget(notice_);
 
         if (data_.native) x_->addItem("Time", -1);
-        for (std::size_t i = 0; i < data_.series.size(); ++i) {
-            const auto& name = data_.series[i].name;
-            x_->addItem(name, static_cast<int>(i));
-            auto* item = new QListWidgetItem(legendKey(seriesColor(i)), name, y_);
-            item->setToolTip(name);
-            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-            item->setCheckState(i == (data_.native ? 0u : 1u) ? Qt::Checked : Qt::Unchecked);
-        }
+        for (std::size_t i = 0; i < data_.series.size(); ++i)
+            addSeries(i, i == (data_.native ? 0u : data_.defaultColumn));
         connect(x_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { refresh(); });
         connect(y_, &QListWidget::itemChanged, this, [this] { refresh(); });
         connect(reset, &QPushButton::clicked, chart_, &PlotCanvas::reset);
@@ -324,6 +365,16 @@ public:
     }
 
 private:
+    void addSeries(std::size_t i, bool checked)
+    {
+        const auto& name = data_.series[i].name;
+        x_->addItem(name, static_cast<int>(i));
+        auto* item = new QListWidgetItem(legendKey(seriesColor(i)), name, y_);
+        item->setToolTip(name);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+    }
+
     void refresh()
     {
         std::vector<PlotCurve> curves;

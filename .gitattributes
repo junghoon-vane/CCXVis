@@ -1,0 +1,4 @@
+# Keep the reference solver output byte-for-byte, including fixed-width padding.
+examples/**/*.frd -text whitespace=-blank-at-eol
+examples/**/*.dat -text
+examples/**/*.12d -text whitespace=-blank-at-eof

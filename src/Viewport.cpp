@@ -3,6 +3,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QFile>
 #include <QImage>
 #include <QMenu>
 #include <QMouseEvent>
@@ -10,6 +11,9 @@
 #include <QSaveFile>
 
 #include <vtkActor.h>
+#include <vtkArrowSource.h>
+#include <vtkStreamTracer.h>
+#include <vtkGlyph3D.h>
 #include <vtkAxesActor.h>
 #include <vtkCaptionActor2D.h>
 #include <vtkCell.h>
@@ -44,9 +48,11 @@
 #include <vtkScalarBarActor.h>
 #include <vtkTextActor.h>
 #include <vtkTextProperty.h>
+#include <vtkTextRenderer.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkUnstructuredGridGeometryFilter.h>
+#include <vtkWindow.h>
 
 #include <algorithm>
 #include <cmath>
@@ -145,6 +151,36 @@ public:
     vtkTypeMacro(ContourLegend, vtkScalarBarActor);
 
 protected:
+    void RebuildLayout(vtkViewport* viewport) override
+    {
+        const auto* size = viewport->GetSize();
+        if (size[0] > 0 && size[1] > 0) {
+            const int dpi = viewport->GetVTKWindow()->GetDPI();
+            const auto measure = [dpi](vtkTextProperty* property, const char* text) {
+                int bounds[4]{};
+                auto* renderer = vtkTextRenderer::GetInstance();
+                if (!text || !*text || !renderer->GetBoundingBox(property, text, bounds, dpi)) return QSize(0, 0);
+                return QSize(bounds[1] - bounds[0] + 1, bounds[3] - bounds[2] + 1);
+            };
+            const auto title = measure(GetTitleTextProperty(), GetTitle());
+            // Reserve room for the longest scientific notation produced by the tick format.
+            const auto tick = measure(GetLabelTextProperty(), "-8.888e-308");
+            const int margin = std::max(2, size[0] / 50);
+            const int bar = std::max(10, dpi / 5);
+            const int available = std::max(1, size[0] - 2 * margin);
+            const int ideal = std::max(title.width() + 12, bar + tick.width() + 16);
+            const int width = std::min(ideal, available);
+            const int tickRoom = static_cast<int>(GetHeight() * size[1]) - title.height() - 12;
+            const int tickSpacing = tick.height() + 8;
+            SetUnconstrainedFontSize(ideal <= available && tickRoom >= tickSpacing);
+            SetNumberOfLabels(std::clamp(tickRoom / tickSpacing + 1, 2, 5));
+            SetPosition(static_cast<double>(size[0] - margin - width) / size[0], 0.15);
+            SetWidth(static_cast<double>(width) / size[0]);
+            SetBarRatio(std::min(.375, static_cast<double>(bar) / width));
+        }
+        Superclass::RebuildLayout(viewport);
+    }
+
     void ConfigureScalarBar() override
     {
         Superclass::ConfigureScalarBar();
@@ -263,11 +299,15 @@ void buildEdgeGeometry(vtkUnstructuredGrid* grid, vtkPolyData* wire, vtkPolyData
 struct Viewport::Render {
     vtkNew<vtkGenericOpenGLRenderWindow> window;
     vtkNew<vtkRenderer> renderer;
+    vtkNew<vtkAxesActor> axes;
     vtkNew<vtkOrientationMarkerWidget> orientation;
     vtkNew<vtkUnstructuredGrid> grid;
     vtkNew<vtkDataSetSurfaceFilter> surface;
     vtkNew<vtkPolyDataMapper> mapper;
     vtkNew<vtkActor> meshActor;
+    vtkNew<vtkActor> missingActor;
+    vtkNew<vtkActor> overlayActor;
+    vtkNew<vtkPolyDataMapper> overlayMapper;
     vtkNew<vtkPolyData> wireEdges;
     vtkNew<vtkPolyData> meshEdges;
     vtkNew<vtkPolyData> featureEdges;
@@ -310,27 +350,11 @@ Viewport::Viewport(QWidget* parent)
     setRenderWindow(r.window);
     r.window->AddRenderer(r.renderer);
     r.window->SetMultiSamples(0);
-    r.renderer->SetBackground(0.075, 0.10, 0.15);
     r.renderer->GetActiveCamera()->ParallelProjectionOn();
 
-    vtkNew<vtkAxesActor> axes;
-    axes->SetShaftTypeToCylinder();
-    axes->SetCylinderRadius(0.035);
-    const auto styleAxis = [](vtkProperty* shaft, vtkProperty* tip, vtkCaptionActor2D* caption,
-                              double red, double green, double blue) {
-        shaft->SetColor(red, green, blue);
-        tip->SetColor(red, green, blue);
-        auto* label = caption->GetCaptionTextProperty();
-        label->SetColor(red, green, blue);
-        label->ItalicOff();
-    };
-    styleAxis(axes->GetXAxisShaftProperty(), axes->GetXAxisTipProperty(),
-              axes->GetXAxisCaptionActor2D(), 1., 0.30, 0.30);
-    styleAxis(axes->GetYAxisShaftProperty(), axes->GetYAxisTipProperty(),
-              axes->GetYAxisCaptionActor2D(), 0.38, 0.90, 0.41);
-    styleAxis(axes->GetZAxisShaftProperty(), axes->GetZAxisTipProperty(),
-              axes->GetZAxisCaptionActor2D(), 0.42, 0.75, 1.);
-    r.orientation->SetOrientationMarker(axes);
+    r.axes->SetShaftTypeToCylinder();
+    r.axes->SetCylinderRadius(0.035);
+    r.orientation->SetOrientationMarker(r.axes);
     r.orientation->SetViewport(0.02, 0.02, 0.20, 0.24);
     r.orientation->KeyPressActivationOff();
     r.orientation->SetInteractor(interactor());
@@ -344,9 +368,13 @@ Viewport::Viewport(QWidget* parent)
     r.mapper->InterpolateScalarsBeforeMappingOn();
     r.mapper->SetLookupTable(r.colors);
     r.meshActor->SetMapper(r.mapper);
-    r.meshActor->GetProperty()->SetColor(0.70, 0.78, 0.86);
     r.meshActor->GetProperty()->SetPointSize(5);
     r.renderer->AddActor(r.meshActor);
+    r.overlayActor->SetMapper(r.overlayMapper);
+    r.overlayActor->PickableOff();
+    r.overlayActor->GetProperty()->LightingOff();
+    r.overlayMapper->ScalarVisibilityOff();
+    r.overlayMapper->SetRelativeCoincidentTopologyLineOffsetParameters(0., -5.);
 
     vtkMapper::SetResolveCoincidentTopologyToPolygonOffset();
     r.edgeMapper->SetInputData(r.meshEdges);
@@ -365,7 +393,6 @@ Viewport::Viewport(QWidget* parent)
     r.featureActor->SetMapper(r.featureMapper);
     r.featureActor->PickableOff();
     r.featureActor->GetProperty()->LightingOff();
-    r.featureActor->GetProperty()->SetColor(0.82, 0.91, 0.99);
     r.featureActor->GetProperty()->SetLineWidth(2.);
     r.renderer->AddActor(r.featureActor);
 
@@ -380,13 +407,10 @@ Viewport::Viewport(QWidget* parent)
     r.sectionMapper->SelectColorArray("Result");
     r.sectionMapper->InterpolateScalarsBeforeMappingOn();
     r.sectionActor->SetMapper(r.sectionMapper);
-    r.sectionActor->GetProperty()->SetColor(r.meshActor->GetProperty()->GetColor());
     r.sectionActor->GetProperty()->LightingOff();
     r.sectionActor->GetProperty()->SetLineWidth(2.);
     r.sectionActor->GetProperty()->SetPointSize(5.);
     r.renderer->AddActor(r.sectionActor);
-    applyVisualization();
-
     r.colors->SetNanColor(0.56, 0.56, 0.62, 1.);
     r.colors->SetHueRange(0.67, 0.0);
     fillColorTable(*r.colors, r.colorMap, r.colorCount);
@@ -394,12 +418,12 @@ Viewport::Viewport(QWidget* parent)
     r.legend->SetMaximumNumberOfColors(r.colorCount);
     r.legend->SetNumberOfLabels(5);
     r.legend->SetLabelFormat("%.4g");
-    r.legend->SetMaximumWidthInPixels(130);
     r.legend->SetPosition(0.83, 0.15);
     r.legend->SetWidth(0.16);
     r.legend->SetHeight(0.68);
-    r.legend->GetLabelTextProperty()->SetColor(0.92, 0.94, 1.);
-    r.legend->GetTitleTextProperty()->SetColor(0.92, 0.94, 1.);
+    r.legend->UnconstrainedFontSizeOn();
+    r.legend->GetLabelTextProperty()->SetFontSize(defaultLegendFontSize);
+    r.legend->GetTitleTextProperty()->SetFontSize(defaultLegendFontSize);
     r.legend->VisibilityOff();
     r.renderer->AddActor2D(r.legend);
 
@@ -407,8 +431,6 @@ Viewport::Viewport(QWidget* parent)
     r.frameLabel->SetPosition(0.025, 0.965);
     r.frameLabel->GetTextProperty()->SetVerticalJustificationToTop();
     r.frameLabel->GetTextProperty()->SetFontSize(17);
-    r.frameLabel->GetTextProperty()->SetColor(0.92, 0.94, 1.);
-    r.frameLabel->GetTextProperty()->ShadowOn();
     r.frameLabel->VisibilityOff();
     r.renderer->AddActor2D(r.frameLabel);
 
@@ -419,7 +441,6 @@ Viewport::Viewport(QWidget* parent)
     r.picker->SetTolerance(0.012);
     r.pickedMapper->SetInputData(r.pickedPoint);
     r.highlight->SetMapper(r.pickedMapper);
-    r.highlight->GetProperty()->SetColor(1., 1., 1.);
     r.highlight->GetProperty()->SetPointSize(11);
     r.highlight->PickableOff();
     r.highlight->VisibilityOff();
@@ -436,6 +457,7 @@ Viewport::Viewport(QWidget* parent)
         if (state.onPick) state.onPick(self.pickAt(xy[0], xy[1]));
     });
     interactor()->AddObserver(vtkCommand::LeftButtonPressEvent, r.click, 1.f);
+    setBackgroundShade(defaultBackgroundShade);
 }
 
 Viewport::~Viewport()
@@ -526,13 +548,16 @@ void Viewport::setRotationCenter(const ccxvis::Point& center)
     redraw();
 }
 
-void Viewport::setMesh(const ccxvis::Mesh& mesh)
+void Viewport::setMesh(const ccxvis::Mesh& mesh, bool resetView)
 {
     contextMenu_->hide();
     rightPress_.reset();
     rotationTarget_.reset();
     setSection(std::nullopt);
     auto& r = *render_;
+    clearOverlay();
+    r.renderer->RemoveActor(r.missingActor);
+    r.missingActor->SetMapper(nullptr);
     r.sectionGrid->Initialize();
     r.grid->Initialize();
     vtkNew<vtkPoints> points;
@@ -563,7 +588,50 @@ void Viewport::setMesh(const ccxvis::Mesh& mesh)
         // VTK's overlay renderer is non-interactive. Disable the widget's mouse handlers too.
         r.orientation->InteractiveOff();
     }
-    view({1, 1, 1}, {0, 0, 1});
+    if (resetView) view(CameraPreset::Isometric);
+    else r.renderer->ResetCameraClippingRange();
+}
+
+void Viewport::setMissingElements(const ccxvis::Mesh& mesh, const std::vector<std::size_t>& indices)
+{
+    // Keep context geometry independent of contour scalars, picking and the legend.
+    auto& r = *render_;
+    r.renderer->RemoveActor(r.missingActor);
+    r.missingActor->SetMapper(nullptr);
+    if (!indices.empty()) {
+        vtkNew<vtkUnstructuredGrid> grid;
+        vtkNew<vtkPoints> points;
+        points->SetDataTypeToDouble();
+        grid->SetPoints(points);
+        grid->Allocate(indices.size());
+        std::vector<vtkIdType> mapping(mesh.nodes.size(),-1);
+        std::vector<vtkIdType> ids;
+        for (auto index : indices) {
+            const auto& element = mesh.elements.at(index);
+            ids.clear();
+            for (auto point : ccxvis::vtkConnectivity(element)) {
+                auto& id = mapping.at(point);
+                if (id < 0) id = points->InsertNextPoint(mesh.nodes[point].position.data());
+                ids.push_back(id);
+            }
+            grid->InsertNextCell(cellTypes.at(element.type),ids.size(),ids.data());
+        }
+        vtkNew<vtkDataSetSurfaceFilter> surface;
+        surface->SetInputData(grid);
+        vtkNew<vtkPolyDataMapper> mapper;
+        mapper->SetInputConnection(surface->GetOutputPort());
+        mapper->ScalarVisibilityOff();
+        r.missingActor->SetMapper(mapper);
+        r.missingActor->PickableOff();
+        auto* property = r.missingActor->GetProperty();
+        property->SetColor(.68,.68,.68);
+        property->SetOpacity(.38);
+        property->EdgeVisibilityOn();
+        property->SetEdgeColor(.5,.5,.5);
+        r.renderer->AddActor(r.missingActor);
+    }
+    r.renderer->ResetCameraClippingRange();
+    redraw();
 }
 
 void Viewport::setPositions(const std::vector<ccxvis::Point>& positions)
@@ -622,6 +690,7 @@ void Viewport::beginAnimation()
 {
     auto& r = *render_;
     const auto* clipping = r.renderer->GetActiveCamera()->GetClippingRange();
+    clearOverlay();
     r.originalClipping = std::array{clipping[0], clipping[1]};
     contextMenu_->hide();
     rightPress_.reset();
@@ -661,6 +730,66 @@ void Viewport::setColorSteps(std::optional<int> steps)
     updateColors();
 }
 
+void Viewport::setBackgroundShade(int shade)
+{
+    auto& r = *render_;
+    const double level = std::clamp(shade, 0, 255) / 255.;
+    const bool light = level >= .46;
+    const double text = light ? 0. : .98;
+    r.renderer->SetBackground(level, level, level);
+    for (auto* property : {r.legend->GetTitleTextProperty(), r.legend->GetLabelTextProperty(),
+                           r.frameLabel->GetTextProperty()}) {
+        property->SetColor(text, text, text);
+        property->SetShadow(!light);
+    }
+    r.highlight->GetProperty()->SetColor(text, text, text);
+    r.overlayActor->GetProperty()->SetColor(text, text, text);
+    const auto mesh = light ? std::array{.23, .31, .40} : std::array{.70, .78, .86};
+    const auto feature = light ? std::array{.08, .14, .23} : std::array{.82, .91, .99};
+    r.meshActor->GetProperty()->SetColor(mesh[0], mesh[1], mesh[2]);
+    r.sectionActor->GetProperty()->SetColor(mesh[0], mesh[1], mesh[2]);
+    r.featureActor->GetProperty()->SetColor(feature[0], feature[1], feature[2]);
+
+    const auto styleAxis = [light](vtkProperty* shaft, vtkProperty* tip, vtkCaptionActor2D* caption,
+                                   double red, double green, double blue) {
+        const double intensity = light ? .48 : 1.;
+        shaft->SetColor(red * intensity, green * intensity, blue * intensity);
+        tip->SetColor(red * intensity, green * intensity, blue * intensity);
+        auto* label = caption->GetCaptionTextProperty();
+        label->SetColor(red * intensity, green * intensity, blue * intensity);
+        label->SetShadow(!light);
+        label->ItalicOff();
+    };
+    styleAxis(r.axes->GetXAxisShaftProperty(), r.axes->GetXAxisTipProperty(),
+              r.axes->GetXAxisCaptionActor2D(), 1., .30, .30);
+    styleAxis(r.axes->GetYAxisShaftProperty(), r.axes->GetYAxisTipProperty(),
+              r.axes->GetYAxisCaptionActor2D(), .38, .90, .41);
+    styleAxis(r.axes->GetZAxisShaftProperty(), r.axes->GetZAxisTipProperty(),
+              r.axes->GetZAxisCaptionActor2D(), .42, .75, 1.);
+    applyVisualization();
+    redraw();
+}
+
+void Viewport::setLegendFontFile(const QString& path)
+{
+    auto* legend = render_->legend.GetPointer();
+    const auto filename = QFile::encodeName(path);
+    for (auto* property : {legend->GetTitleTextProperty(), legend->GetLabelTextProperty()}) {
+        property->SetFontFamily(path.isEmpty() ? VTK_ARIAL : VTK_FONT_FILE);
+        property->SetFontFile(path.isEmpty() ? nullptr : filename.constData());
+    }
+    redraw();
+}
+
+void Viewport::setLegendFontSize(int points)
+{
+    auto* legend = render_->legend.GetPointer();
+    const auto size = std::clamp(points, minimumLegendFontSize, maximumLegendFontSize);
+    legend->GetTitleTextProperty()->SetFontSize(size);
+    legend->GetLabelTextProperty()->SetFontSize(size);
+    redraw();
+}
+
 void Viewport::updateColors()
 {
     auto& r = *render_;
@@ -688,7 +817,7 @@ void Viewport::applyVisualization()
     r.edgeActor->SetPickable(wire);
     r.edgeMapper->SetInputData(wire ? r.wireEdges.GetPointer() : r.meshEdges.GetPointer());
     r.edgeMapper->SetScalarVisibility(wire && r.mapper->GetScalarVisibility());
-    if (wire) r.edgeActor->GetProperty()->SetColor(0.70, 0.78, 0.86);
+    if (wire) r.edgeActor->GetProperty()->SetColor(r.meshActor->GetProperty()->GetColor());
     else r.edgeActor->GetProperty()->SetColor(0.12, 0.15, 0.21);
     r.featureActor->SetVisibility(showFeatures);
     r.sectionActor->SetVisibility(!wire && r.section.has_value());
@@ -733,7 +862,7 @@ void Viewport::setSection(std::optional<SectionPlane> section)
         if (section && !r.sectionGrid->GetPoints()) buildSectionMesh();
         r.surface->SetInputData(section ? r.sectionGrid.GetPointer() : r.grid.GetPointer());
         for (auto* mapper : {r.mapper.GetPointer(), r.edgeMapper.GetPointer(),
-                             r.featureMapper.GetPointer(), r.pickedMapper.GetPointer()}) {
+                             r.featureMapper.GetPointer(), r.pickedMapper.GetPointer(), r.overlayMapper.GetPointer()}) {
             if (section) mapper->AddClippingPlane(r.sectionPlane);
             else mapper->RemoveClippingPlane(r.sectionPlane);
         }
@@ -768,6 +897,19 @@ void Viewport::setOrthogonal(bool enabled)
 {
     render_->renderer->GetActiveCamera()->SetParallelProjection(enabled);
     redraw();
+}
+
+void Viewport::view(CameraPreset preset)
+{
+    switch (preset) {
+    case CameraPreset::Isometric: return view({1, 1, 1}, {0, 0, 1});
+    case CameraPreset::Front: return view({0, 1, 0}, {0, 0, 1});
+    case CameraPreset::Back: return view({0, -1, 0}, {0, 0, 1});
+    case CameraPreset::Right: return view({1, 0, 0}, {0, 0, 1});
+    case CameraPreset::Left: return view({-1, 0, 0}, {0, 0, 1});
+    case CameraPreset::Top: return view({0, 0, 1}, {0, 1, 0});
+    case CameraPreset::Bottom: return view({0, 0, -1}, {0, 1, 0});
+    }
 }
 
 void Viewport::view(const ccxvis::Point& direction, const ccxvis::Point& up)
@@ -883,7 +1025,8 @@ QSize Viewport::saveImage(const QString& path, const QSize& outputSize)
         auto fitted = image.scaled(outputSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         fitted.setDevicePixelRatio(1);
         image = QImage(outputSize, QImage::Format_RGB32);
-        image.fill(QColor::fromRgbF(0.075, 0.10, 0.15));
+        const auto* background = render_->renderer->GetBackground();
+        image.fill(QColor::fromRgbF(background[0], background[1], background[2]));
         QPainter painter(&image);
         painter.drawImage((image.width() - fitted.width()) / 2, (image.height() - fitted.height()) / 2, fitted);
     }
@@ -897,4 +1040,129 @@ void Viewport::redraw()
 {
     if (isValid()) render_->window->Render();
     update();
+}
+
+void Viewport::clearOverlay()
+{
+    auto& r = *render_;
+    if (!r.renderer->HasViewProp(r.overlayActor)) return;
+    r.renderer->RemoveActor(r.overlayActor);
+    r.meshActor->GetProperty()->SetOpacity(1.);
+    r.sectionActor->GetProperty()->SetOpacity(1.);
+    r.overlayMapper->SetInputData(nullptr);
+    redraw();
+}
+
+namespace {
+bool traceVelocity(vtkUnstructuredGrid* grid, const std::vector<ccxvis::Point>& vectors, vtkPolyData* output)
+{
+    // Keep the contour scalars on the display grid. Never integrate across a missing sample.
+    vtkNew<vtkUnstructuredGrid> flow;
+    flow->SetPoints(grid->GetPoints());
+    flow->Allocate(grid->GetNumberOfCells());
+    vtkNew<vtkDoubleArray> velocity;
+    velocity->SetName("Velocity");
+    velocity->SetNumberOfComponents(3);
+    for (const auto& v : vectors) velocity->InsertNextTuple(v.data());
+    flow->GetPointData()->SetVectors(velocity);
+    for (vtkIdType i = 0; i < grid->GetNumberOfCells(); ++i) {
+        auto* cell = grid->GetCell(i);
+        if (cell->GetCellDimension() != 3) continue;
+        bool complete = true;
+        for (int j = 0; j < cell->GetNumberOfPoints(); ++j)
+            for (const auto value : vectors[cell->GetPointId(j)]) complete &= std::isfinite(value);
+        if (complete) flow->InsertNextCell(cell->GetCellType(), cell->GetPointIds());
+    }
+    if (!flow->GetNumberOfCells()) return false;
+    vtkNew<vtkPoints> seeds;
+    seeds->SetDataTypeToDouble();
+    const auto stride = (flow->GetNumberOfCells()+99)/100;
+    for (vtkIdType i = 0; i < flow->GetNumberOfCells(); i += stride) {
+        auto* cell = flow->GetCell(i);
+        double param[3], point[3];
+        int sub = cell->GetParametricCenter(param);
+        std::vector<double> weights(cell->GetNumberOfPoints());
+        cell->EvaluateLocation(sub,param,point,weights.data());
+        seeds->InsertNextPoint(point);
+    }
+    vtkNew<vtkPolyData> source;
+    source->SetPoints(seeds);
+    vtkNew<vtkStreamTracer> tracer;
+    tracer->SetInputData(flow);
+    tracer->SetSourceData(source);
+    tracer->SetIntegratorTypeToRungeKutta4();
+    tracer->SetIntegrationDirectionToBoth();
+    tracer->SetIntegrationStepUnit(vtkStreamTracer::CELL_LENGTH_UNIT);
+    tracer->SetInitialIntegrationStep(.05);
+    tracer->SetMaximumPropagation(2*grid->GetLength());
+    tracer->SetMaximumNumberOfSteps(2000);
+    tracer->SetComputeVorticity(false);
+    tracer->Update();
+    output->ShallowCopy(tracer->GetOutput());
+    return output->GetNumberOfLines() > 0;
+}
+}
+
+bool Viewport::setOverlay(const std::vector<ccxvis::Point>& vectors, Overlay mode)
+{
+    clearOverlay();
+    auto& r = *render_;
+    const double length = r.grid->GetLength();
+    if (vectors.size() != static_cast<std::size_t>(r.grid->GetNumberOfPoints()) || !(length > 0)) return false;
+    vtkNew<vtkPolyData> output;
+    if (mode == Overlay::Streamlines) {
+        if (!traceVelocity(r.grid,vectors,output)) return false;
+        r.meshActor->GetProperty()->SetOpacity(.24);
+        r.sectionActor->GetProperty()->SetOpacity(.24);
+        r.overlayActor->GetProperty()->SetLineWidth(2.);
+        r.overlayMapper->SetInputData(output);
+        r.renderer->AddActor(r.overlayActor);
+        redraw();
+        return true;
+    }
+    vtkNew<vtkPoints> seeds;
+    seeds->SetDataTypeToDouble();
+    vtkNew<vtkDoubleArray> directions;
+    directions->SetNumberOfComponents(3);
+    double maximum = 0;
+    std::size_t count = 0;
+    for (const auto& v : vectors) {
+        const double norm = std::hypot(v[0], v[1], v[2]);
+        if (!std::isfinite(norm) || norm <= 0) continue;
+        ++count;
+        maximum = std::max(maximum, norm);
+    }
+    if (!count) return false;
+    const auto stride = (count + 1499) / 1500;
+    std::size_t valid = 0;
+    for (std::size_t i = 0; i < vectors.size(); ++i) {
+        const auto& v = vectors[i];
+        const double norm = std::hypot(v[0], v[1], v[2]);
+        if (!std::isfinite(norm) || norm <= 0 || valid++ % stride) continue;
+        const auto* point = r.grid->GetPoint(i);
+        seeds->InsertNextPoint(point);
+        directions->InsertNextTuple(v.data());
+        // Principal axes have no preferred sign.
+        if (mode == Overlay::Axes) {
+            seeds->InsertNextPoint(point);
+            directions->InsertNextTuple3(-v[0],-v[1],-v[2]);
+        }
+    }
+    vtkNew<vtkPolyData> samples;
+    samples->SetPoints(seeds);
+    samples->GetPointData()->SetVectors(directions);
+    vtkNew<vtkArrowSource> arrow;
+    vtkNew<vtkGlyph3D> glyph;
+    glyph->SetInputData(samples);
+    glyph->SetSourceConnection(arrow->GetOutputPort());
+    glyph->SetVectorModeToUseVector();
+    glyph->SetScaleModeToScaleByVector();
+    glyph->SetScaleFactor(length * (mode == Overlay::Axes ? .025 : .07) / maximum);
+    glyph->Update();
+    output->ShallowCopy(glyph->GetOutput());
+    r.overlayMapper->SetInputData(output);
+    r.renderer->AddActor(r.overlayActor);
+    r.renderer->ResetCameraClippingRange();
+    redraw();
+    return true;
 }

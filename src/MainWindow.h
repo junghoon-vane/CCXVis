@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ContourSequence.h"
+#include "InputDeckEditor.h"
 #include "Viewport.h"
 
 #include <QFutureWatcher>
@@ -34,6 +35,14 @@ private:
     using Selection = ccxvis::ContourSelection;
     void closeEvent(QCloseEvent* event) override;
     void showAnimation();
+    void setupResultTools(QMenu* plot, QMenu* animate);
+    void updateResultTools(bool available);
+    void showDirections(int axis, bool streamlines = false);
+    void previewHarmonics();
+    QAction* arrows_;
+    QAction* streamlines_;
+    QMenu* axes_;
+    QAction* harmonic_;
     void refreshAnimation();
     void stopAnimation();
     void shutdownAnimation();
@@ -49,10 +58,11 @@ private:
         QString error;
         QString filename;
         Result initial;
+        ccxvis::InputDeck inputDeck;
     };
 
     void rebuildFields(int frame, bool preserve, bool load = true);
-    void selectField(std::size_t dataset, int component);
+    void selectField(QAction* choice, bool load = true);
     void fetchResult();
     static Result readResult(ccxvis::FrdDocument& document, Selection selection, bool readDisplacements = true);
     void showResult(Result result);
@@ -65,22 +75,29 @@ private:
 
     Viewport* viewport_;
     QComboBox* step_;
+    QComboBox* field_;
+    QComboBox* component_;
     QMenu* fields_;
     QActionGroup* fieldChoices_;
     QLabel* probe_;
     QAction* deform_;
     QDoubleSpinBox* scale_;
     QAction* open_;
+    QAction* modifyDeck_;
     QAction* export_;
     QAction* probeAction_;
     QAction* view_;
+    QAction* style_;
     QAction* fit_;
     QAction* result_;
     QAction* stepFrame_;
+    QAction* averaging_;
+    QString frdPath_;
+    void showAveraging();
     QAction* plot_;
-    QToolButton* fieldButton_;
     QAction* options_;
     QAction* scaleOption_;
+    double yieldStrength_ = 0;
     QAction* animate_;
     Animation* animation_ = nullptr;
     QAction* sectionAction_;
@@ -96,6 +113,7 @@ private:
     QFutureWatcher<Import> importer_;
     QFutureWatcher<Result> fieldReader_;
     std::shared_ptr<ccxvis::FrdDocument> document_;
+    ccxvis::InputDeck inputDeck_;
     std::weak_ptr<ccxvis::FrdDocument> fieldDocument_;
     Result displayed_;
     Selection nextSelection_;

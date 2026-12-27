@@ -1,3 +1,16 @@
+# Local builds and packaged releases
 /build/
 /build-*/
 /CMakeUserPresets.json
+/dist/
+
+# Local Codex instructions, session helpers and execution reports
+/.codex/
+/.agents/
+*IMPLEMENTATION*
+/CODEX*
+/resume
+/WELDING_REGRESSION_REPORT.md
+
+# Local credentials
+/.aws/

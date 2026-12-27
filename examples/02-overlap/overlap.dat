@@ -1,0 +1,20 @@
+
+                        S T E P       1
+
+
+                                INCREMENT     1
+
+
+ stresses (elem, integ.pnt.,sxx,syy,szz,sxy,sxz,syz) for set PAIR and time  0.1000000E+01
+
+         1   1  0.000000E+00  0.000000E+00  1.000000E+01  0.000000E+00  0.000000E+00  0.000000E+00
+         2   1  0.000000E+00  0.000000E+00  2.000000E+01  0.000000E+00  0.000000E+00  0.000000E+00
+
+ stresses (elem, integ.pnt.,sxx,syy,szz,sxy,sxz,syz) for set LAST and time  0.1000000E+01
+
+         3   1  0.000000E+00  0.000000E+00  3.000000E+01  0.000000E+00  0.000000E+00  0.000000E+00
+
+ stresses (elem, integ.pnt.,sxx,syy,szz,sxy,sxz,syz) for set OVERLAP and time  0.1000000E+01
+
+         2   1  0.000000E+00  0.000000E+00  2.000000E+01  0.000000E+00  0.000000E+00  0.000000E+00
+         3   1  0.000000E+00  0.000000E+00  3.000000E+01  0.000000E+00  0.000000E+00  0.000000E+00

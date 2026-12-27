@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "MainWindow.h"
 #include "CurvePlot.h"
+#include "DesktopTheme.h"
 #include "Viewport.h"
 
 #include <QAction>
@@ -13,6 +14,7 @@
 #include <QDir>
 #include <QListWidget>
 #include <QElapsedTimer>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QImage>
 #include <QInputDialog>
@@ -22,6 +24,7 @@
 #include <QMouseEvent>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QSurfaceFormat>
 #include <QTemporaryFile>
@@ -47,6 +50,8 @@
 #include <vtkRenderer.h>
 #include <vtkRendererCollection.h>
 #include <vtkScalarBarActor.h>
+#include <vtkTextProperty.h>
+#include <vtkTextRenderer.h>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -236,6 +241,7 @@ int main(int argc, char** argv)
 try {
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
     QApplication application(argc, argv);
+    ccxvis::applyDesktopTheme(application);
     require(argc == 2 || argc == 3, "Supply result.frd and optionally a render output path");
     testQuadraticProbe();
     testVisualization();
@@ -247,14 +253,15 @@ try {
     QStringList menuTitles;
     for (auto* action : window.menuBar()->actions())
         menuTitles << action->text().remove('&');
-    require(menuTitles == QStringList{"File", "View", "Result", "Plot", "Options", "Tools", "Animate"},
+    require(menuTitles == QStringList{"File", "Result", "Plot", "Tools", "Animate", "Options"},
             "The main menu bar follows the results workflow");
 
     auto* frames = window.findChild<QComboBox*>("frames");
     auto* file = window.findChild<QMenu*>("fileMenu");
     auto* result = window.findChild<QMenu*>("resultMenu");
     auto* fields = window.findChild<QMenu*>("fieldsMenu");
-    auto* fieldButton = window.findChild<QToolButton*>("fieldOutputButton");
+    auto* field = window.findChild<QComboBox*>("resultField");
+    auto* component = window.findChild<QComboBox*>("resultComponent");
     auto* tools = window.findChild<QMenu*>("toolsMenu");
     auto* toolbar = window.findChild<QToolBar*>("resultsToolbar");
     auto* viewMenu = window.findChild<QMenu*>("viewMenu");
@@ -263,9 +270,11 @@ try {
     auto* deformation = window.findChild<QAction*>("deformation");
     auto* scale = window.findChild<QDoubleSpinBox*>("deformationScale");
     auto* viewport = dynamic_cast<Viewport*>(window.findChild<QWidget*>("viewport"));
-    require(frames && file && result && fields && fieldButton && viewMenu && plot && tools && options &&
+    require(frames && file && result && fields && viewMenu && plot && tools && options &&
                 toolbar && deformation && scale && viewport,
             "Viewer controls are present");
+    require(field && component && toolbar->isAncestorOf(field) && toolbar->isAncestorOf(component),
+            "The toolbar has separate field and component dropdowns");
     require(window.centralWidget() == viewport, "The viewport fills the main area");
     require(window.windowTitle() == "CCXVis", "The window starts with the CCXVis title");
     const auto menuAction = [](QMenu* menu, const QString& name) -> QAction* {
@@ -274,23 +283,80 @@ try {
         }
         throw std::runtime_error("Missing menu action " + name.toStdString());
     };
+    auto* backgrounds = options->findChild<QMenu*>("backgroundColorMenu");
+    auto* legendMenu = options->findChild<QMenu*>("legendMenu");
+    auto* legendFont = options->findChild<QComboBox*>("legendFontFamily");
+    auto* legendSize = options->findChild<QSpinBox*>("legendFontSize");
+    require(backgrounds && backgrounds->actions().size() == 10 && options->menuAction()->isEnabled(),
+            "Options provides ten background presets before a file is loaded");
+    require(legendMenu && legendFont && legendSize && legendMenu->isAncestorOf(legendFont) &&
+                legendMenu->isAncestorOf(legendSize), "Options provides legend font and point size controls");
+    const auto background = [viewport] {
+        const auto* rgb = viewport->renderWindow()->GetRenderers()->GetFirstRenderer()->GetBackground();
+        return std::array{rgb[0], rgb[1], rgb[2]};
+    };
+    constexpr double smoke = 245. / 255.;
+    require(menuAction(backgrounds, "White Smoke")->isChecked() &&
+            background() == std::array{smoke, smoke, smoke}, "The viewport starts on White Smoke");
+    require(window.palette().window().color() == QColor(245, 245, 245) &&
+            window.palette().windowText().color().lightness() < 100, "White Smoke desktop with dark text");
+    auto* initialLegend = contourLegend(*viewport);
+    require(initialLegend, "Legend exists before loading results");
+    require(legendSize->value() == 18 && initialLegend->GetTitleTextProperty()->GetFontSize() == 18 &&
+            initialLegend->GetLabelTextProperty()->GetFontSize() == 18,
+            "The legend menu, title and tick labels start at 18 pt");
+    for (auto* text : {initialLegend->GetTitleTextProperty(), initialLegend->GetLabelTextProperty()}) {
+        const auto* rgb = text->GetColor();
+        require(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0 && !text->GetShadow(),
+                "Legend title and tick labels start in solid black without shadows");
+    }
+    double previousShade = 2.;
+    for (auto* action : backgrounds->actions()) {
+        action->trigger();
+        const auto rgb = background();
+        require(action->isChecked() && rgb[0] == rgb[1] && rgb[1] == rgb[2] && rgb[0] < previousShade,
+                "The checked preset applies a grayscale value with decreasing brightness");
+        previousShade = rgb[0];
+    }
+    require(background() == std::array{0., 0., 0.}, "Black sets the renderer background to black");
+    menuAction(backgrounds, "White")->trigger();
+    require(background() == std::array{1., 1., 1.}, "White sets the renderer background to white");
     auto* open = menuAction(file, "Open FRD…");
     auto* exportPng = menuAction(file, "Export PNG…");
     auto* stepFrame = menuAction(result, "Step/Frame…");
-    auto* fit = menuAction(viewMenu, "Fit");
+    const auto shortcuts = toolbar->actions();
+    auto* styleMenu = toolbar->findChild<QMenu*>("displayStyleMenu");
+    require(shortcuts.size() >= 3 && shortcuts[0]->text() == "Fit" &&
+                shortcuts[1] == viewMenu->menuAction() && styleMenu && shortcuts[2] == styleMenu->menuAction(),
+            "Fit, View and Style lead the results toolbar");
+    auto* fit = shortcuts[0];
+    for (auto* menu : {viewMenu, styleMenu}) {
+        auto* button = qobject_cast<QToolButton*>(toolbar->widgetForAction(menu->menuAction()));
+        require(button && !button->icon().isNull() && button->popupMode() == QToolButton::InstantPopup &&
+                    !button->isEnabled(), "The camera and display menus are single-click toolbar buttons");
+    }
+    for (auto* action : {fit, deformation, menuAction(tools, "Section View"), menuAction(tools, "Probe"),
+                         window.findChild<QAction*>("contourAnimation"), exportPng})
+        require(action && shortcuts.contains(action) && !action->icon().isNull(),
+                "Toolbar shortcuts share their menu actions and have icons");
+    require(menuAction(styleMenu, "Mesh") == menuAction(plot, "Mesh"),
+            "Toolbar display modes share the Plot menu selection");
     auto* orthogonal = menuAction(viewMenu, "Orthogonal");
     require(open->isEnabled() && !exportPng->isEnabled() && !fit->isEnabled() &&
                 !stepFrame->isEnabled() && !frames->isEnabled() && !fields->menuAction()->isEnabled() &&
-                !fieldButton->isEnabled(), "Commands that need a result start disabled");
+                !field->isEnabled() && !component->isEnabled(), "Commands that need a result start disabled");
     require(open->shortcut() == QKeySequence(QKeySequence::Open) && fit->shortcut() == QKeySequence(Qt::Key_F) &&
                 exportPng->shortcut() == QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S),
-            "The File and View menus retain the existing keyboard shortcuts");
+            "The File commands and Fit retain their keyboard shortcuts");
     require(plot->actions().contains(deformation) && options->isAncestorOf(scale),
             "Plot contains the deformation toggle and Options contains its scale");
-    require(result->actions().contains(fields->menuAction()) && fields->title() == "Field Output" &&
-                fieldButton->menu() == fields && toolbar->isAncestorOf(fieldButton),
-            "Result and the quick toolbar share the Field Output menu");
+    require(result->actions().contains(fields->menuAction()) && fields->title() == "Field Output",
+            "Field Output remains available in the Result menu");
     require(!toolbar->actions().contains(open), "Open FRD is available from the File menu");
+    auto* welcome = viewport->findChild<QWidget*>("openResultsPrompt");
+    auto* start = viewport->findChild<QToolButton*>("openResultsButton");
+    require(welcome && !welcome->isHidden() && start && start->defaultAction() == open,
+            "The empty viewport uses the File menu's Open FRD action");
     require(toolbar->isAncestorOf(frames) && toolbar->actions().contains(fit),
             "The top toolbar keeps shortcuts for fitting and selecting a frame");
     {
@@ -313,10 +379,49 @@ try {
         require(window.findChildren<QDialog*>("xyPlotWindow").size() == 1, "Reuse the plot window for the same file");
         chart->close();
     }
-    window.openFile(QString::fromLocal8Bit(argv[1]));
+    bool pickerReady = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        pickerReady = dialog->fileMode() == QFileDialog::ExistingFile &&
+                      dialog->selectedNameFilter().contains("*.frd *.FRD");
+        for (const auto* name : {"backButton", "forwardButton", "toParentButton", "newFolderButton",
+                                 "listModeButton", "detailModeButton"}) {
+            auto* button = dialog->findChild<QToolButton*>(name);
+            pickerReady = pickerReady && button && !button->icon().isNull() &&
+                          button->iconSize().width() >= 24 && button->width() >= 40 &&
+                          button->height() >= 40 && !button->toolTip().isEmpty();
+        }
+        dialog->selectFile(QFileInfo(QString::fromLocal8Bit(argv[1])).absoluteFilePath());
+        static_cast<QDialog*>(dialog)->accept();
+        if (dialog->isVisible()) dialog->reject();
+    });
+    open->trigger();
+    require(pickerReady, "Open FRD provides large navigation and view buttons with tooltips");
     await([&] { return deformation->isEnabled(); });
+    require(welcome->isHidden(), "The start prompt disappears when results load");
     require(exportPng->isEnabled() && stepFrame->isEnabled() && frames->isEnabled() &&
-                fields->menuAction()->isEnabled() && fieldButton->isEnabled(), "Opening results enables both entry points");
+                fields->menuAction()->isEnabled() && field->isEnabled() && component->isEnabled(),
+            "Opening results enables the menu and both dropdowns");
+    require(field->currentText() == "Displacement" && component->currentText() == "Magnitude" &&
+                component->findText("D1") >= 0 && component->findText("SXX") < 0,
+            "The component dropdown initially lists the displacement components");
+    field->setCurrentText("Stress");
+    auto* stressMenu = menuAction(fields, "Stress")->menu();
+    require(component->currentText() == "von Mises" && component->findText("SXX") >= 0 &&
+                component->findText("D1") < 0 && menuAction(stressMenu, "von Mises")->isChecked(),
+            "Selecting Stress replaces the component choices and selects von Mises");
+    component->setCurrentText("SXX");
+    frames->setCurrentIndex(1);
+    await([&] { return deformation->isEnabled(); });
+    require(field->currentText() == "Stress" && component->currentText() == "SXX" &&
+                menuAction(menuAction(fields, "Stress")->menu(), "SXX")->isChecked() &&
+                QString::fromUtf8(contourLegend(*viewport)->GetTitle()) == "Stress · SXX",
+            "The frame change preserves the toolbar and contour component during a queued read");
+    menuAction(menuAction(fields, "Displacement")->menu(), "Magnitude")->trigger();
+    require(field->currentText() == "Displacement" && component->currentText() == "Magnitude" &&
+                component->findText("SXX") < 0, "A Result menu selection updates both dropdowns");
+    await([&] { return deformation->isEnabled(); });
     bool choseFrame = false;
     QTimer::singleShot(0, &window, [&] {
         if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
@@ -347,6 +452,12 @@ try {
     require(orthogonal->isChecked(), "View starts with orthogonal projection");
     auto* camera = viewport->renderWindow()->GetRenderers()->GetFirstRenderer()->GetActiveCamera();
     require(camera->GetParallelProjection(), "The initial projection is orthogonal");
+    require(viewMenu->menuAction()->isEnabled() && styleMenu->menuAction()->isEnabled(),
+            "Loading a result enables the camera and display menus");
+    menuAction(viewMenu, "Top (+Z)")->trigger();
+    require(std::abs(camera->GetDirectionOfProjection()[2] + 1.) < 1e-8,
+            "The toolbar Top preset looks down the Z axis");
+    menuAction(viewMenu, "Isometric")->trigger();
     orthogonal->trigger();
     require(!camera->GetParallelProjection(), "Orthogonal off uses perspective");
     orthogonal->trigger();
@@ -354,7 +465,7 @@ try {
     const auto fittedScale = camera->GetParallelScale();
     camera->SetParallelScale(fittedScale / 2);
     fit->trigger();
-    require(std::abs(camera->GetParallelScale() - fittedScale) < 1e-8, "Fit works from View");
+    require(std::abs(camera->GetParallelScale() - fittedScale) < 1e-8, "Fit restores the camera scale");
 
     auto* sectionAction = window.findChild<QAction*>("sectionView");
     auto* sectionControls = window.findChild<QToolBar*>("sectionControls");
@@ -382,17 +493,46 @@ try {
                 !flip->isChecked() && viewport->sectionIntersectsMesh(), "Section starts with an X midpoint cut");
     require(triadVisible(), "The orientation triad stays visible during a section cut");
     auto* palettes = options->findChild<QMenu*>("colormapMenu");
-    auto* colorScale = options->findChild<QMenu*>("colorScaleMenu");
-    auto* colorSteps = options->findChild<QSpinBox*>("colorSteps");
-    require(palettes && colorScale && colorSteps && colorScale->isAncestorOf(colorSteps),
-            "Options contains colormap, color scale, and step controls");
+    auto* legendScale = legendMenu->findChild<QComboBox*>("legendScale");
+    auto* colorSteps = legendMenu->findChild<QSpinBox*>("colorSteps");
+    require(palettes && legendScale && colorSteps,
+            "Legend contains the color scale and step controls alongside the font settings");
     auto* rainbow = menuAction(palettes, "Rainbow");
-    auto* continuous = menuAction(colorScale, "Continuous");
-    auto* discrete = menuAction(colorScale, "Discrete");
-    require(rainbow->isChecked() && continuous->isChecked() && !colorSteps->isEnabled(),
+    require(rainbow->isChecked() && legendScale->currentText() == "Continuous" && !colorSteps->isEnabled(),
             "Rainbow and Continuous are the defaults and steps start disabled");
     auto* legend = contourLegend(*viewport);
     require(legend && legend->GetVisibility(), "A contour legend is visible during a section cut");
+    auto* legendTitle = legend->GetTitleTextProperty();
+    auto* legendLabels = legend->GetLabelTextProperty();
+    require(legendTitle->GetColor()[0] < .25 && legendLabels->GetColor()[0] < .25,
+            "The legend uses dark text on a light background");
+    menuAction(backgrounds, "Charcoal")->trigger();
+    constexpr double charcoal = 32. / 255.;
+    require(background() == std::array{charcoal, charcoal, charcoal}, "Charcoal retains its original shade");
+    require(legendTitle->GetColor()[0] > .75 && legendLabels->GetColor()[0] > .75,
+            "The legend uses light text on a dark background");
+    menuAction(backgrounds, "White")->trigger();
+    if (!QStandardPaths::findExecutable("fc-list").isEmpty())
+        require(legendFont->count() > 1, "The legend font dropdown lists installed fonts");
+    QString chosenFont;
+    if (legendFont->count() > 1) {
+        legendFont->setCurrentIndex(1);
+        require(legendTitle->GetFontFamily() == VTK_FONT_FILE && legendLabels->GetFontFamily() == VTK_FONT_FILE,
+                "The selected font file is used in both legend text styles");
+        chosenFont = QFile::decodeName(legendTitle->GetFontFile());
+        require(QFileInfo(chosenFont).isFile() && chosenFont == QFile::decodeName(legendLabels->GetFontFile()),
+                "The title and labels use the same installed font file");
+    }
+    auto* textRenderer = vtkTextRenderer::GetInstance();
+    int smallText[4] = {}, largeText[4] = {};
+    legendSize->setValue(10);
+    require(textRenderer->GetBoundingBox(legendLabels, "123.4", smallText, 96), "Measure small legend labels");
+    legendSize->setValue(20);
+    require(legendTitle->GetFontSize() == 20 && legendLabels->GetFontSize() == 20 &&
+                legend->GetUnconstrainedFontSize() &&
+                textRenderer->GetBoundingBox(legendLabels, "123.4", largeText, 96) &&
+                largeText[1] - largeText[0] > smallText[1] - smallText[0],
+            "The point size changes the title and tick labels, including the actual glyph dimensions");
     auto* colors = vtkLookupTable::SafeDownCast(legend->GetLookupTable());
     require(colors && colors->GetNumberOfTableValues() == 256, "Continuous uses a smooth lookup table");
     const std::array<double, 2> resultRange{colors->GetRange()[0], colors->GetRange()[1]};
@@ -407,16 +547,20 @@ try {
     }
     require(!rainbow->isChecked() && std::equal(resultRange.begin(), resultRange.end(), colors->GetRange()),
             "Changing the palette preserves the active result range");
-    discrete->trigger();
-    require(discrete->isChecked() && !continuous->isChecked() && colorSteps->isEnabled() &&
-                colorSteps->value() == 11 && legend->GetMaximumNumberOfColors() == 11 &&
-                colors->GetNumberOfTableValues() == 11, "Discrete gives the legend and model eleven bands");
+    legendScale->setCurrentText("Discrete");
+    require(colorSteps->isEnabled(), "Discrete enables the step count");
+    colorSteps->setValue(8);
+    require(legend->GetMaximumNumberOfColors() == 8 && colors->GetNumberOfTableValues() == 8,
+            "Eight steps give the legend and model eight bands immediately");
+    require(std::equal(resultRange.begin(), resultRange.end(), colors->GetRange()),
+            "Changing the legend scale preserves the full result range");
     const auto bin = [&](double fraction) {
         return colors->GetIndex(resultRange[0] + fraction * (resultRange[1] - resultRange[0]));
     };
-    for (int i = 0; i < 11; ++i)
-        require(bin((i + 0.25) / 11.) == i && bin((i + 0.75) / 11.) == i,
-                "Each equal-width interval maps to one discrete color");
+    for (int i = 0; i < 8; ++i)
+        require(bin((i + 0.01) / 8.) == i && bin((i + 0.99) / 8.) == i,
+                "The entire range is divided into eight equal-width intervals");
+    require(bin(0.) == 0 && bin(1.) == 7, "The first and last bands include the range endpoints");
     const auto checkContourMappers = [&](int expected) {
         auto* actors = viewport->renderWindow()->GetRenderers()->GetFirstRenderer()->GetActors();
         actors->InitTraversal();
@@ -435,14 +579,11 @@ try {
     menuAction(plot, "Edge")->trigger();
     checkContourMappers(1);
     menuAction(plot, "Surface")->trigger();
-    colorSteps->setValue(7);
-    require(legend->GetMaximumNumberOfColors() == 7 && colors->GetNumberOfTableValues() == 7,
-            "The step control updates both color scales immediately");
-    continuous->trigger();
+    legendScale->setCurrentText("Continuous");
     require(!colorSteps->isEnabled() && colors->GetNumberOfTableValues() == 256,
             "Continuous restores smooth colors while retaining the step setting");
-    discrete->trigger();
-    require(colorSteps->value() == 7 && legend->GetMaximumNumberOfColors() == 7,
+    legendScale->setCurrentText("Discrete");
+    require(colorSteps->value() == 8 && legend->GetMaximumNumberOfColors() == 8,
             "Returning to Discrete restores the chosen number of steps");
     sectionAxis->setCurrentIndex(1);
     using Axis = Viewport::SectionAxis;
@@ -512,8 +653,8 @@ try {
     await([&] { return deformation->isEnabled(); });
     require(frames->currentIndex() == 9 && selectedField() == "von Mises",
             "Latest frame and field are selected after rapid changes");
-    require(fieldButton->text() == "Field · von Mises" && fields->title() == "Field Output",
-            "The toolbar shows the selected component and the Result menu keeps its command label");
+    require(field->currentText() == "Stress" && component->currentText() == "von Mises",
+            "Both dropdowns show the selected stress result");
     require(getPlane() && std::abs(getPlane()->GetOrigin()[1] - requested) < 1e-8,
             "Field and frame changes preserve the section coordinate");
     require(!scale->isEnabled(), "Scale is disabled while deformation is off");
@@ -546,16 +687,17 @@ try {
     dismiss.start();
     window.openFile(QString::fromLocal8Bit(argv[1]) + ".does-not-exist");
     await([&] { return window.statusBar()->currentMessage().contains("could not open"); });
-    require(frames->currentIndex() == 9 && selectedField() == "von Mises" && getPlane(),
+    require(frames->currentIndex() == 9 && selectedField() == "von Mises" && getPlane() &&
+                field->currentText() == "Stress" && component->currentText() == "von Mises",
             "Failed open preserves the displayed result and section");
 
     QFile original(QString::fromLocal8Bit(argv[1]));
     require(original.open(QIODevice::ReadOnly), "Open upstream fixture for mutation");
     const auto originalContents = original.readAll();
     auto contents = originalContents;
-    const auto field = contents.indexOf(" -4  DISP");
-    const auto payload = contents.indexOf("\n -1", field);
-    require(field >= 0 && payload >= 0, "Find first displacement value");
+    const auto displacementBlock = contents.indexOf(" -4  DISP");
+    const auto payload = contents.indexOf("\n -1", displacementBlock);
+    require(displacementBlock >= 0 && payload >= 0, "Find first displacement value");
     contents.replace(payload + 14, 12, " UNAVAILABLE");
     QTemporaryFile malformed;
     require(malformed.open() && malformed.write(contents) == contents.size() && malformed.flush(),
@@ -571,13 +713,21 @@ try {
                 replacement.flush(), "Write a replacement FRD");
     window.openFile(replacement.fileName());
     await([&] { return frames->currentIndex() == 0 && deformation->isEnabled(); });
+    require(field->currentText() == "Displacement" && component->currentText() == "Magnitude",
+            "A successful open resets the dropdowns to the new initial contour");
     require(!sectionAction->isChecked() && sectionControls->isHidden() && !getPlane(),
             "A successful open resets the section for the new document");
     require(triadVisible(), "Loading a replacement FRD preserves a single visible orientation triad");
     colors->Build();
-    require(discrete->isChecked() && colorSteps->value() == 7 && legend->GetMaximumNumberOfColors() == 7 &&
-                colors->GetNumberOfTableValues() == 7 && std::abs(colors->GetTableValue(0)[2] - .329) < .01,
+    require(legendScale->currentText() == "Discrete" && colorSteps->value() == 8 &&
+                legend->GetMaximumNumberOfColors() == 8 && colors->GetNumberOfTableValues() == 8 &&
+                std::abs(colors->GetTableValue(0)[2] - .329) < .01,
             "A replacement FRD retains the palette and band count");
+    require(background() == std::array{1., 1., 1.} && legendSize->value() == 20 &&
+                legendTitle->GetFontSize() == 20 && (chosenFont.isEmpty() ||
+                (legendTitle->GetFontFamily() == VTK_FONT_FILE &&
+                 QFile::decodeName(legendTitle->GetFontFile()) == chosenFont)),
+            "A replacement FRD retains the background and legend typography");
 
     if (render) {
         await([&] { return viewport->isValid(); }, "No OpenGL context for the PNG rendering test");

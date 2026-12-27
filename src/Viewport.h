@@ -14,8 +14,13 @@ class Viewport : public QVTKOpenGLNativeWidget {
 public:
     enum class Visualization { Surface, Edge, Mesh, FeaturedEdge, FeaturedEdgeWithMesh };
     enum class ColorMap { Rainbow, Viridis, Inferno, Plasma, CoolToWarm, Jet };
+    enum class CameraPreset { Isometric, Front, Back, Right, Left, Top, Bottom };
     static constexpr int minimumColorSteps = 2;
     static constexpr int maximumColorSteps = 256;
+    static constexpr int defaultBackgroundShade = 245; // White Smoke
+    static constexpr int minimumLegendFontSize = 8;
+    static constexpr int maximumLegendFontSize = 32;
+    static constexpr int defaultLegendFontSize = 18;
     enum class SectionAxis { X, Y, Z };
     struct SectionPlane {
         SectionAxis axis;
@@ -26,8 +31,12 @@ public:
     explicit Viewport(QWidget* parent = nullptr);
     ~Viewport() override;
 
+    enum class Overlay { Arrows, Axes, Streamlines };
+    bool setOverlay(const std::vector<ccxvis::Point>& vectors, Overlay mode);
+    void clearOverlay();
     void setVisualization(Visualization mode);
-    void setMesh(const ccxvis::Mesh& mesh);
+    void setMesh(const ccxvis::Mesh& mesh, bool resetView = true);
+    void setMissingElements(const ccxvis::Mesh& mesh, const std::vector<std::size_t>& indices);
     void setResult(const std::vector<double>& values, const QString& label,
                    std::optional<std::array<double, 2>> fixedRange = std::nullopt);
     void beginAnimation();
@@ -35,12 +44,16 @@ public:
     void endAnimation();
     void setColorMap(ColorMap map);
     void setColorSteps(std::optional<int> steps);
+    void setBackgroundShade(int shade);
+    void setLegendFontFile(const QString& path);
+    void setLegendFontSize(int points);
     void setPositions(const std::vector<ccxvis::Point>& positions);
     void setSection(std::optional<SectionPlane> section);
     std::array<double, 2> sectionBounds(SectionAxis axis) const;
     bool sectionIntersectsMesh();
     void fit();
     void setOrthogonal(bool enabled);
+    void view(CameraPreset preset);
     void view(const ccxvis::Point& direction, const ccxvis::Point& up);
     void setProbing(bool active);
     void onNodePicked(std::function<void(std::optional<std::size_t>)> callback);

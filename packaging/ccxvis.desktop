@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CCXVis
+GenericName=CalculiX Results Viewer
+Comment=Inspect CalculiX meshes, contours and time histories
+Exec=ccxvis %f
+Icon=ccxvis
+Terminal=false
+Categories=Science;Engineering;
+Keywords=CalculiX;FEA;FRD;stress;

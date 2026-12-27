@@ -34,12 +34,16 @@ public:
         setWindowTitle("Contour Animation");
         setMinimumWidth(410);
         auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(18, 16, 18, 16);
+        layout->setSpacing(12);
         summary_ = new QLabel(this);
         summary_->setTextFormat(Qt::PlainText);
         summary_->setWordWrap(true);
         layout->addWidget(summary_);
 
         auto* form = new QFormLayout;
+        form->setHorizontalSpacing(12);
+        form->setVerticalSpacing(8);
         first_ = new QComboBox(this);
         first_->setObjectName("animationFirst");
         last_ = new QComboBox(this);
@@ -133,7 +137,8 @@ public:
         if (phase_ == Phase::Idle && available_) {
             const auto active = window_.displayed_.selection;
             if (window_.document_ != listedDocument_.lock() || active.frame != listedSelection_.frame ||
-                active.dataset != listedSelection_.dataset || active.component != listedSelection_.component) {
+                active.dataset != listedSelection_.dataset || active.component != listedSelection_.component ||
+                active.yieldStrength != listedSelection_.yieldStrength) {
                 listedDocument_ = window_.document_;
                 listedSelection_ = active;
                 const auto& document = *window_.document_;

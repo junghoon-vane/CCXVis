@@ -150,6 +150,7 @@ std::vector<Element> readElements(std::istream& file, int format, std::size_t co
 {
     std::vector<Element> elements;
     std::unordered_set<Id> ids;
+    std::map<std::string,int> namedMaterials;
     std::string record;
     const int width = format == 0 ? 5 : 10;
     if (format == 3) invalid("unsupported element record format");
@@ -162,11 +163,18 @@ std::vector<Element> readElements(std::istream& file, int format, std::size_t co
             if (code != -1) invalid("expected element record");
             element.id = integer<Id>(record, 3, width);
             element.type = integer(record, 3 + width, 5);
+            // The fluid writer uses a five-character name instead of a material ID.
+            const auto material = column(record, 13 + width, 5);
+            if (material.find_first_not_of("0123456789") == View::npos)
+                element.material = integer(record, 13 + width, 5);
+            else
+                element.material = namedMaterials.emplace(std::string(material),
+                    -1-static_cast<int>(namedMaterials.size())).first->second;
         } else {
             element.id = binary<std::int32_t>(file);
             element.type = binary<std::int32_t>(file);
             binary<std::int32_t>(file);  // Group
-            binary<std::int32_t>(file);  // Material
+            element.material = binary<std::int32_t>(file);
         }
         if (element.id <= 0 || !ids.insert(element.id).second) invalid("invalid or duplicate element ID");
         const auto size = nodesInElement(element.type);
@@ -190,68 +198,13 @@ std::vector<Element> readElements(std::istream& file, int format, std::size_t co
         }
         elements.push_back(std::move(element));
     }
-    if (count && elements.size() != count) invalid("element count differs from header");
+    // Some ASCII writers count only the original elements before expansion.
+    // Consume the complete -3 terminated block, still rejecting short blocks.
+    if (elements.size() < count) invalid("element count differs from header");
     return elements;
 }
 
-template<std::size_t N>
-std::optional<std::array<std::size_t, N>> components(
-    const Dataset& dataset, const std::array<View, N>& names)
-{
-    std::array<std::size_t, N> result{};
-    for (std::size_t i = 0; i < N; ++i) {
-        const auto found = std::find(dataset.components.begin(), dataset.components.end(), names[i]);
-        if (found == dataset.components.end()) return std::nullopt;
-        result[i] = std::distance(dataset.components.begin(), found);
-    }
-    return result;
-}
-
-std::optional<std::array<std::size_t, 6>> stressComponents(const Dataset& dataset)
-{
-    if (dataset.field != "STRESS" || dataset.complex) return std::nullopt;
-    auto result = components<6>(dataset, {"SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"});
-    if (!result) result = components<6>(dataset, {"SXX", "SYY", "SZZ", "SXY", "SYZ", "SXZ"});
-    return result;
-}
-
 } // namespace
-
-std::optional<std::array<std::size_t, 3>> displacementComponents(const Dataset& dataset)
-{
-    if (dataset.field != "DISP" || dataset.complex) return std::nullopt;
-    return components<3>(dataset, {"D1", "D2", "D3"});
-}
-
-bool canComputeMises(const Dataset& dataset)
-{
-    return stressComponents(dataset).has_value();
-}
-
-std::vector<double> derive(const Dataset& dataset, const FieldValues& values, Derived kind)
-{
-    const auto size = values.components.at(0).size();
-    std::vector<double> output(size, missing);
-    if (kind == Derived::Magnitude) {
-        const auto xyz = displacementComponents(dataset);
-        if (!xyz) invalid("displacement components unavailable");
-        for (std::size_t i = 0; i < size; ++i)
-            output[i] = std::hypot(values.components[(*xyz)[0]][i],
-                                   values.components[(*xyz)[1]][i], values.components[(*xyz)[2]][i]);
-    } else {
-        const auto six = stressComponents(dataset);
-        if (!six) invalid("stress components unavailable");
-        const auto& c = values.components;
-        const auto& j = *six;
-        for (std::size_t i = 0; i < size; ++i) {
-            const auto x = c[j[0]][i], y = c[j[1]][i], z = c[j[2]][i];
-            const auto xy = c[j[3]][i], yz = c[j[4]][i], zx = c[j[5]][i];
-            output[i] = std::hypot(std::hypot(x-y, y-z, z-x) / std::sqrt(2.0),
-                                   std::sqrt(3.0) * std::hypot(xy, yz, zx));
-        }
-    }
-    return output;
-}
 
 std::vector<std::size_t> vtkConnectivity(const Element& element)
 {
@@ -293,6 +246,7 @@ FrdDocument FrdDocument::open(const std::filesystem::path& path)
             continue;
         }
         terminated = false;
+        if (code == "1C" && !sawNodes) continue;
         if (code == "1P") {
             const auto key = column(record, 5, 5);
             if (key == "PSTEP") {
@@ -317,6 +271,7 @@ FrdDocument FrdDocument::open(const std::filesystem::path& path)
             if (!sawNodes || sawElements) invalid("unexpected element block");
             sawElements = true;
             doc.mesh_.elements = readElements(file, formatOf(record), countOf(record), doc.nodeIndex_);
+            doc.extraElements_ = countOf(record) && doc.mesh_.elements.size() > countOf(record);
         } else if (code == "100C") {
             if (!sawNodes) invalid("results precede the mesh");
             const auto format = formatOf(record);
@@ -361,8 +316,11 @@ FrdDocument FrdDocument::open(const std::filesystem::path& path)
                     next(file, record);
                     const auto flag = integer(record, 0, 3);
                     if (flag == -3) break;
-                    if (flag == -1) ++rows;
-                    else if (flag == -6) supported = false;
+                    if (flag == -1) {
+                        ++rows;
+                        if (supported && !doc.nodeIndex_.count(integer<Id>(record, 3, format ? 10 : 5)))
+                            ++dataset.offMeshRows;
+                    } else if (flag == -6) supported = false;
                     else if (flag != -2) invalid("unexpected result record");
                 }
                 if (supported && count && rows != count) invalid("result count differs from header");
@@ -379,6 +337,7 @@ FrdDocument FrdDocument::open(const std::filesystem::path& path)
                 ++doc.skipped_;
                 continue;
             }
+            dataset.empty = rows == 0;
             const auto ordinal = doc.datasets_.size();
             auto target = doc.frames_.size();
             if (identifiable && std::isfinite(frame.parameter)) {
@@ -415,6 +374,7 @@ FieldValues FrdDocument::readField(std::size_t dataset)
     FieldValues values;
     values.components.assign(channels, std::vector<double>(mesh_.nodes.size(), missing));
     std::vector<bool> seen(mesh_.nodes.size());
+    std::unordered_set<Id> unmatched;
     file_.clear();
     file_.seekg(block.offset);
     if (!file_) invalid("could not seek to results");
@@ -430,8 +390,13 @@ FieldValues FrdDocument::readField(std::size_t dataset)
             id = binary<std::int32_t>(file_);
         }
         const auto found = nodeIndex_.find(id);
-        if (found == nodeIndex_.end() || seen[found->second]) invalid("unknown or duplicate result node ID");
-        seen[found->second] = true;
+        if (found == nodeIndex_.end()) {
+            if (block.format >= 2 || id <= 0 || !unmatched.insert(id).second)
+                invalid("unknown or duplicate result node ID");
+        } else {
+            if (seen[found->second]) invalid("duplicate result node ID");
+            seen[found->second] = true;
+        }
         for (std::size_t i = 0; i < channels; ++i) {
             double value;
             if (block.format < 2) {
@@ -443,7 +408,7 @@ FieldValues FrdDocument::readField(std::size_t dataset)
             } else {
                 value = block.format == 2 ? binary<float>(file_) : binary<double>(file_);
             }
-            if (std::isfinite(value)) values.components[i][found->second] = value;
+            if (found != nodeIndex_.end() && std::isfinite(value)) values.components[i][found->second] = value;
         }
     }
     if (block.format < 2) {

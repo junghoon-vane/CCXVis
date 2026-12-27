@@ -18,6 +18,22 @@ int seriesNamed(const ccxvis::CurveData& data, const QString& name)
     throw std::runtime_error("Missing curve series: " + name.toStdString());
 }
 
+void progress()
+{
+    const auto sta = ccxvis::parseCurveData(
+        "SUMMARY OF JOB INFORMATION\n STEP INC ATT ITRS TOT TIME STEP TIME INC TIME\n"
+        "1 2 1U 8 0.1 0.1 0.2\n1 2 2 3 0.2 0.2 0.1\n",false);
+    const auto unsuccessful = ccxvis::pairCurve(sta,0,8);
+    require(unsuccessful.points.size()==2 && unsuccessful.points[0]==QPointF(1,1) &&
+            unsuccessful.points[1]==QPointF(2,0) && sta.series[3].samples[1].value==2,
+            "Keep the cutback and successful retry in solver order");
+    const auto cvg = ccxvis::parseCurveData(
+        "SUMMARY OF C0NVERGENCE INFORMATION\n STEP INC ATT ITER\n EL. FORCE\n (#) (%)\n"
+        "1 2 1 1 0 5D-1 9 0 3\n1 2 1 2 0 1D-1 1 0 1\n",false);
+    require(cvg.series.size()==10 && cvg.series.at(cvg.defaultColumn).samples[1].value==.1,
+            "Convergence percentage history");
+}
+
 void tables()
 {
     const auto csv = ccxvis::parseCurveData("\xef\xbb\xbf\"Motion, mm\",\"Load \"\"peak\"\"\"\r\n1D-3,2E+1\r\n,3\r\n2,NaN\r\n3,4\r\n", true);
@@ -85,7 +101,7 @@ void native()
  stresses (elem, integ.pnt.,sxx,syy,szz,sxy,sxz,syz) for set EALL and time 3
         1 1 0 0 0 0 0 0
 )", false);
-    require(data.native && data.series.size() == 18, "Parse all supported nodal block quantities and totals");
+    require(data.native && data.series.size() == 24, "Parse all supported nodal block quantities and totals");
     const int x = seriesNamed(data, "Displacement · TIP · Node 9 · vx (L)");
     const int y = seriesNamed(data, "Force · BASE · Set total · fx");
     const auto history = ccxvis::pairCurve(data, -1, x);
@@ -138,12 +154,17 @@ void duplicateAndUnsupported()
     require(xy.ambiguousTimes == 1 && xy.unmatchedTimes == 1 && !xy.points.front() &&
             xy.points.back() == QPointF(30, 6), "Duplicate times are ambiguous and unmatched times are counted");
 
-    try {
-        ccxvis::parseCurveData("stresses (elem, integ.pnt.,sxx) for set EALL and time 1\n1 1 42\n", false);
-        throw std::logic_error("Element-only DAT accepted");
-    } catch (const std::runtime_error& error) {
-        require(QString::fromUtf8(error.what()).contains("*EL PRINT"), "Explain unsupported native output");
-    }
+    const auto elements = ccxvis::parseCurveData(
+        "stresses (elem, integ.pnt.,sxx) for set EALL and time 1\n1 1 42\n1 2 7\n"
+        "stresses (elem, integ.pnt.,sxx) for set EALL and time 2\n1 2 8\n1 1 41\n"
+        "volume (element, volume) for set EALL and time 2\n1 12\n", false);
+    const int ip = seriesNamed(elements,"Stresses · EALL · Element 1 · IP 1 · sxx");
+    require(elements.series.size() == 3 && elements.series[ip].samples.at(1).value == 41,
+            "Element histories remain separate across reordered integration points");
+    const auto modal = ccxvis::parseCurveData(
+        " E I G E N V A L U E   O U T P U T\n MODE NO    EIGENVALUE\n 1 4 2 .318 0\n", false);
+    require(modal.series.size()==5 && !modal.native && modal.series[3].samples[0].value == .318,
+            "Mode table uses its own axis");
 }
 }
 
@@ -151,6 +172,7 @@ int main()
 {
     try {
         tables();
+        progress();
         native();
         skipsAbsentNodesInBothAxes();
         fluidQuantities();
